@@ -20,7 +20,7 @@ insert into public.faculty_profiles (email, full_name, password_hash, appraisal_
 values (
   'admin@dypatil.edu',                                                    -- change if needed
   'System Administrator',
-  '$2b$12$qcXvEq3zaGKoTQfW1A1E8OUa1/60tvnjUbQ6UyftGI8AbvcuQuE2W',       -- hash of REDACTED_PASSWORD
+  '<REPLACE_WITH_BCRYPT_HASH>',       -- hash of REDACTED_OLD_PASSWORD
   'admin',
   true
 )
