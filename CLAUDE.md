@@ -152,6 +152,20 @@ async def my_route(current_user: CurrentUser):
 
 ---
 
+## Security Invariants (Do Not Regress)
+
+Read [`Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md`](Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md) before modifying auth, uploads, or admin endpoints, and always run `pytest tests/test_security_hardening.py`.
+
+1. **Public registration (`POST /auth/register`)**: NEVER trust `appraisal_role` from unauthenticated requests. Public signup is restricted to `faculty` / `non_teaching_staff` only (privileged/reviewer roles must return `403`, except authenticated Director creating an `hod` in their own school). Honor `ALLOW_REGISTRATIONS`.
+2. **Email verification (`POST /auth/login`)**: NEVER auto-set `is_verified = True` during login. Reject unverified or inactive accounts with `403`.
+3. **DB restore (`POST /admin/restore/db`)**: NEVER pass unvalidated `.sql` uploads to `psql -f` (always run `_validate_sql_dump_safe()` to block `\!` / `psql` meta-commands and `COPY ... PROGRAM` before touching the DB), and ALWAYS close the request's `db` session + dispose the engine pool before spawning `psql` to avoid a self-deadlock on `faculty_profiles`.
+4. **File uploads & serving (`upload.py`, `auth.py`, `main.py`)**: Enforce `ALLOWED_UPLOAD_EXTENSIONS`, sanitize `folder`/`filename`, verify `Path.resolve().is_relative_to()` BEFORE touching disk, and NEVER re-mount `./uploads` via `StaticFiles` (serve exclusively via `/api/v1/upload/view/{path}` with `X-Content-Type-Options: nosniff`).
+5. **Zip restore (`POST /admin/restore/uploads`)**: NEVER call `zipf.extractall()` without two-pass Zip Slip, symlink, size, and extension validation.
+6. **Admin config (`GET/PUT /admin/config`)**: Keep secrets masked (`SECRET_ENV_KEYS`) on `GET` and reject `\n`/`\r` on `PUT`.
+7. **Production surface**: Keep `ENVIRONMENT=production` set in production `.env` (automatically disables `/docs`, `/redoc`, `/openapi.json`), require `CurrentUser` on any route returning user emails/PII (including `GET /schools/{school_code}/hods`), and never commit `.env*` or `.sql`/`.dump` backups.
+
+---
+
 ## CORS Allowed Origins
 Configured in `src/main.py`. Currently hardcoded — add new frontend URLs to the `origins` list there.
 
