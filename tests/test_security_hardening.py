@@ -304,3 +304,17 @@ async def test_admin_config_masks_secrets_and_blocks_newlines(client, tmp_path, 
     assert ok_put.status_code == 200
     env_text = (tmp_path / ".env").read_text(encoding="utf-8")
     assert "SuperSecretSMTP!" in env_text
+
+
+# ---------------------------------------------------------------------------
+# 6. HOD listing requires authentication (no unauthenticated email harvesting)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_list_school_hods_requires_authentication(client):
+    unauth = await client.get("/api/v1/schools/SoCSEA/hods")
+    assert unauth.status_code == 401
+
+    fac = await _seed_user("sec_hod_reader@test.com", role="faculty")
+    auth = await client.get("/api/v1/schools/SoCSEA/hods", headers=_auth_header(fac))
+    assert auth.status_code == 200

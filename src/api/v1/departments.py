@@ -241,6 +241,7 @@ async def delete_department(
 @router.get("/{school_code}/hods", response_model=List[dict])
 async def list_hods(
     school_code: str,
+    current_user: CurrentUser,
     academic_year: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db)
 ):

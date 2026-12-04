@@ -37,21 +37,27 @@ async def lifespan(app: FastAPI):
         logger.error(f"Error running db cleanup during lifespan startup: {e}")
     yield
 
+_is_prod_env = (
+    os.getenv("ENVIRONMENT", "").lower() == "production"
+    or os.getenv("ENV", "").lower() == "production"
+)
+
 app = FastAPI(
     title="Faculty Appraisal API",
     description="Final Backend API for Faculty Appraisal System",
     version="2.0.0",
     lifespan=lifespan,
+    docs_url=None if _is_prod_env else "/docs",
+    redoc_url=None if _is_prod_env else "/redoc",
+    openapi_url=None if _is_prod_env else "/openapi.json",
 )
 
-# Mount Local Storage (for local migration support)
-# This allows serving files from the configured local directory via http://backend/uploads/...
+# Ensure local storage directory exists when local storage is enabled.
+# Uploaded files are served exclusively via /api/v1/upload/view/{path} which
+# enforces path containment, X-Content-Type-Options: nosniff, and safe downloads.
 local_storage_dir = os.getenv("LOCAL_STORAGE_DIR", "./uploads")
-if os.path.exists(local_storage_dir):
-    app.mount("/uploads", StaticFiles(directory=local_storage_dir), name="uploads")
-elif os.getenv("USE_LOCAL_STORAGE", "false").replace('"', '').replace("'", "").lower() == "true":
+if os.getenv("USE_LOCAL_STORAGE", "false").replace('"', '').replace("'", "").lower() == "true":
     os.makedirs(local_storage_dir, exist_ok=True)
-    app.mount("/uploads", StaticFiles(directory=local_storage_dir), name="uploads")
 
 # CORS Configuration
 ALLOWED_ORIGINS = [

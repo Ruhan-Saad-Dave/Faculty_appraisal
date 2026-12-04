@@ -5,6 +5,12 @@ skills/
 .claude/
 
 .env
+.env.*
+!.env.example
 api_docs.zip
 .claude.zip
 error.txt
+db_backup_*.sql
+*_backup*.sql
+backup_*.sql
+*.dump

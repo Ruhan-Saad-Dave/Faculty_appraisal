@@ -303,7 +303,7 @@ async def test_get_school_hods_format(client, director_headers):
     assert assign_resp.status_code == 200
 
     # 4. Get HODs
-    resp = await client.get("/api/v2/schools/SoCSEA/hods")
+    resp = await client.get("/api/v2/schools/SoCSEA/hods", headers=director_headers)
     assert resp.status_code == 200
     data = resp.json()
 
@@ -350,7 +350,7 @@ async def test_deactivate_hod_success(client, director_headers):
         assert updated_hod.appraisal_role == "hod"  # Role should still read "hod"
 
     # 4. Verify GET /schools/SoCSEA/hods no longer returns this account
-    get_resp = await client.get("/api/v2/schools/SoCSEA/hods")
+    get_resp = await client.get("/api/v2/schools/SoCSEA/hods", headers=director_headers)
     assert get_resp.status_code == 200
     assert not any(item["email"] == "hod_deactivate@test.com" for item in get_resp.json())
 

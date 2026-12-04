@@ -2159,6 +2159,7 @@ def _validate_sql_dump_safe(file_path: str) -> None:
 async def restore_database(
     current_user: CurrentUser,
     file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Restores the database from an uploaded SQL dump file.
@@ -2203,8 +2204,14 @@ async def restore_database(
         if params["password"]:
             env["PGPASSWORD"] = params["password"]
             
-        # Empty all table rows inside public schema without needing table ownership or superuser rights
+        # Terminate any lingering connections (e.g. from other Gunicorn workers)
+        # that would otherwise block ALTER TABLE locks during psql restore, then
+        # empty all table rows inside public schema without needing superuser rights.
         clean_tables_sql = (
+            "SELECT pg_terminate_backend(pid) "
+            "FROM pg_stat_activity "
+            "WHERE datname = current_database() "
+            "  AND pid <> pg_backend_pid(); "
             "DO $$ DECLARE r RECORD; deleted_any boolean := true; iterations integer := 0; BEGIN "
             "WHILE deleted_any AND iterations < 15 LOOP "
             "deleted_any := false; iterations := iterations + 1; "
@@ -2237,7 +2244,14 @@ async def restore_database(
             "-f", temp_file_path
         ]
         
-        # Dispose active connection pool before running psql restore
+        # Release THIS request's checked-out DB session (opened by CurrentUser)
+        # BEFORE spawning psql so psql's ALTER TABLE does not self-deadlock on
+        # faculty_profiles, then dispose the pool.
+        try:
+            await db.rollback()
+            await db.close()
+        except Exception:
+            pass
         await engine.dispose()
 
         def _run_psql_restore():
