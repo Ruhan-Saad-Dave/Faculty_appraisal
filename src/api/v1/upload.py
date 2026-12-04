@@ -2,7 +2,9 @@ import asyncio
 import hashlib
 import io
 import os
+import re
 import logging
+from pathlib import Path
 
 import aiofiles
 from fastapi import APIRouter, File, Form, UploadFile, HTTPException, Request, Depends
@@ -25,6 +27,44 @@ logger = logging.getLogger("src.upload")
 GCP_BUCKET_NAME = os.getenv("GCP_STORAGE_BUCKET")
 GCP_PROJECT_ID  = os.getenv("GCP_PROJECT_ID")
 LOCAL_STORAGE_DIR = os.getenv("LOCAL_STORAGE_DIR", "./uploads")
+
+# Strict allowlist of document/image extensions permitted for appraisal evidence uploads.
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({
+    ".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".txt",
+})
+SAFE_INLINE_EXTENSIONS = frozenset({".pdf", ".jpg", ".jpeg", ".png", ".webp", ".gif"})
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9@._-]+$")
+
+
+def _sanitize_filename(filename: str | None) -> tuple[str, str]:
+    """Return (safe_filename, lowercase_ext) or raise 400 if invalid/disallowed."""
+    raw = os.path.basename((filename or "").replace("\\", "/")).strip()
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", raw).lstrip(".")
+    if not safe:
+        raise HTTPException(status_code=400, detail="Invalid filename.")
+    ext = os.path.splitext(safe.lower())[1]
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File type '{ext or 'unknown'}' is not allowed. Permitted formats: PDF, images (JPG/PNG/WebP/GIF), Office documents, CSV, TXT.",
+        )
+    return safe, ext
+
+
+def _sanitize_folder(folder: str) -> str:
+    """Validate and normalize a relative subfolder path, rejecting any traversal."""
+    cleaned = folder.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("/") or ".." in cleaned:
+        raise HTTPException(status_code=400, detail="Invalid folder path.")
+    segments = [seg for seg in cleaned.split("/") if seg]
+    if not segments:
+        raise HTTPException(status_code=400, detail="Invalid folder path.")
+    for seg in segments:
+        if seg in (".", "..") or not _SAFE_SEGMENT_RE.match(seg):
+            raise HTTPException(status_code=400, detail="Invalid folder path.")
+    return "/".join(segments)
 
 
 # ── PDF optimisation ──────────────────────────────────────────────────────────
@@ -79,12 +119,18 @@ async def upload_file(
     logger.info(f"[DEBUG UPLOAD] Starting upload for file: {file.filename}, type: {content_type}, folder: {folder}")
     logger.info(f"[DEBUG UPLOAD] USE_LOCAL_STORAGE: {os.getenv('USE_LOCAL_STORAGE')}, LOCAL_STORAGE_DIR: {LOCAL_STORAGE_DIR}")
 
-    raw_bytes    = await file.read()
-    safe_name    = (file.filename or "file").replace(" ", "_")
+    raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="File size exceeds the maximum allowed limit of 25 MB.",
+        )
+    safe_name, _ext = _sanitize_filename(file.filename)
+    safe_folder = _sanitize_folder(folder) if folder else None
 
     # Losslessly optimise PDFs before hashing so the stored file is always
     # the smallest valid representation of the same content.
-    if content_type == "application/pdf":
+    if content_type == "application/pdf" and _ext == ".pdf":
         file_bytes = await asyncio.to_thread(_optimize_pdf, raw_bytes)
     else:
         file_bytes = raw_bytes
@@ -106,10 +152,13 @@ async def upload_file(
     except Exception as e:
         logger.error(f"[DEBUG UPLOAD] Error querying active academic year for upload: {e}")
 
-    if folder:
-        object_key = f"{active_year}/{folder}/{content_hash}_{safe_name}"
+    safe_year = _sanitize_folder(str(active_year))
+    safe_email = _sanitize_folder(current_user.email.strip().lower())
+
+    if safe_folder:
+        object_key = f"{safe_year}/{safe_folder}/{content_hash}_{safe_name}"
     else:
-        object_key = f"{active_year}/faculty/{current_user.email}/{content_hash}_{safe_name}"
+        object_key = f"{safe_year}/faculty/{safe_email}/{content_hash}_{safe_name}"
 
     if request:
         app_url = str(request.base_url).rstrip("/")
@@ -118,28 +167,31 @@ async def upload_file(
 
     # ── Local storage fallback ────────────────────────────────────────────────
     if os.getenv("USE_LOCAL_STORAGE", "false").replace('"', '').replace("'", "").lower() == "true":
-        if folder:
-            base_dir = f"{active_year}/{folder}"
+        if safe_folder:
+            base_dir = f"{safe_year}/{safe_folder}"
         else:
-            base_dir = f"{active_year}/faculty/{current_user.email}"
-        target_dir = os.path.join(LOCAL_STORAGE_DIR, base_dir)
+            base_dir = f"{safe_year}/faculty/{safe_email}"
+        storage_root = Path(os.getenv("LOCAL_STORAGE_DIR", LOCAL_STORAGE_DIR)).resolve()
+        target_dir = (storage_root / base_dir).resolve()
+        local_path = (target_dir / f"{content_hash}_{safe_name}").resolve()
+        if not target_dir.is_relative_to(storage_root) or not local_path.is_relative_to(storage_root):
+            raise HTTPException(status_code=400, detail="Invalid upload path.")
         logger.info(f"[DEBUG UPLOAD] Creating directory: {target_dir}")
         os.makedirs(target_dir, exist_ok=True)
-        local_path = os.path.join(target_dir, f"{content_hash}_{safe_name}")
         logger.info(f"[DEBUG UPLOAD] Saving file to local path: {local_path}")
-        deduped    = os.path.exists(local_path)
+        deduped = local_path.exists()
         logger.info(f"[DEBUG UPLOAD] File already exists (deduped): {deduped}")
         if not deduped:
             async with aiofiles.open(local_path, "wb") as fh:
                 await fh.write(file_bytes)
             logger.info(f"[DEBUG UPLOAD] File write completed successfully to {local_path}")
-        rel = os.path.relpath(local_path, LOCAL_STORAGE_DIR).replace("\\", "/")
+        rel = os.path.relpath(str(local_path), str(storage_root)).replace("\\", "/")
         file_url = f"/api/v1/upload/view/{rel}"
         logger.info(f"[DEBUG UPLOAD] Returning local file URL: {file_url}")
         return {
             "url":      file_url,
             "publicId": rel,
-            "name":     file.filename,
+            "name":     safe_name,
             "type":     content_type,
             "deduped":  deduped,
         }
@@ -186,26 +238,38 @@ async def view_file(path: str):
     Serve file from local storage or redirect to GCP Storage bucket.
     This hides bucket details and works dynamically in any environment.
     """
+    if not path or ".." in path or "\\" in path or path.startswith("/"):
+        raise HTTPException(status_code=403, detail="Forbidden.")
+
     use_local = os.getenv("USE_LOCAL_STORAGE", "false").replace('"', '').replace("'", "").lower() == "true"
     logger.info(f"[DEBUG VIEW] Requested view path: {path}")
     if use_local or not GCP_BUCKET_NAME:
-        target_path = os.path.join(LOCAL_STORAGE_DIR, path)
-        exists = os.path.exists(target_path)
-        if not exists:
-            raise HTTPException(
-                status_code=404,
-                detail="File not found."
-            )
-        # Security check: prevent directory traversal
-        abs_target = os.path.abspath(target_path)
-        abs_base = os.path.abspath(LOCAL_STORAGE_DIR)
-        if not abs_target.startswith(abs_base):
+        storage_root = Path(os.getenv("LOCAL_STORAGE_DIR", LOCAL_STORAGE_DIR)).resolve()
+        target_path = (storage_root / path).resolve()
+        # Security check BEFORE existence check to prevent path traversal & filesystem probing
+        if not target_path.is_relative_to(storage_root):
             raise HTTPException(
                 status_code=403,
                 detail="Forbidden."
             )
+        if not target_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="File not found."
+            )
+        ext = target_path.suffix.lower()
+        headers = {"X-Content-Type-Options": "nosniff"}
         logger.info(f"[DEBUG VIEW] Serving file via FileResponse: {target_path}")
-        return FileResponse(target_path)
+        if ext in SAFE_INLINE_EXTENSIONS:
+            return FileResponse(str(target_path), headers=headers)
+        # Force attachment download with neutral MIME type for non-PDF/image files to prevent XSS
+        return FileResponse(
+            str(target_path),
+            filename=target_path.name,
+            media_type="application/octet-stream",
+            content_disposition_type="attachment",
+            headers=headers,
+        )
     else:
         # Redirect to GCP Storage public URL
         gcs_url = f"https://storage.googleapis.com/{GCP_BUCKET_NAME}/{path}"

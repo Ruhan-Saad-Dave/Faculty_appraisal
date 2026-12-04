@@ -1,11 +1,11 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, status, UploadFile, File
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status, UploadFile, File
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, EmailStr
 from dotenv import load_dotenv
 from src.setup.database import get_db
-from src.setup.dependencies import CurrentUser
+from src.setup.dependencies import CurrentUser, get_current_user, normalize_role, normalize_school
 from src.setup.local_auth import create_access_token, verify_password, get_password_hash, decode_access_token
 from src.models.core import FacultyProfile, PasswordResetToken, MfaOtp
 from src.schema.core import FacultyProfileCreate, FacultyProfileUpdate
@@ -13,7 +13,9 @@ from src.crud.core import get_faculty_by_email
 from src.setup.email_utils import send_verification_email, send_reset_email, send_mfa_email, send_sms_otp
 from src.setup.activity_logger import log_activity
 from typing import Optional
+from pathlib import Path
 import uuid
+import re
 from src.setup.rate_limit import check_rate_limit
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
@@ -23,6 +25,11 @@ import os
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Roles permitted via unauthenticated public self-registration.
+# Privileged / reviewer / administrative roles MUST NEVER be self-assignable.
+PUBLIC_REGISTRATION_ROLES = frozenset({"faculty", "non_teaching_staff", "staff"})
+MAX_PROFILE_PICTURE_BYTES = 5 * 1024 * 1024  # 5 MB
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -157,10 +164,17 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     if not user or not verify_password(data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
+    if not user.is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="Account is inactive. Please contact administrator."
+        )
+
     if not user.is_verified:
-        user.is_verified = True
-        await db.commit()
-        await db.refresh(user)
+        raise HTTPException(
+            status_code=403,
+            detail="Please verify your email address before logging in."
+        )
 
     mfa_enabled = os.getenv("MFA_ENABLED", "true").lower() == "true"
     if os.getenv("TWO_FACTOR_AUTH") is not None:
@@ -282,16 +296,75 @@ async def verify_mfa(data: VerifyMfaRequest, db: AsyncSession = Depends(get_db))
     }
 
 @router.post("/register")
-async def register(data: FacultyProfileCreate, db: AsyncSession = Depends(get_db)):
-    existing = await get_faculty_by_email(db, data.email)
+async def register(
+    data: FacultyProfileCreate,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: AsyncSession = Depends(get_db),
+):
+    load_dotenv(override=True)
+    client_ip = request.client.host if request.client else "unknown"
+    await check_rate_limit(f"register:{client_ip}", max_requests=10, window_seconds=300)
+
+    clean_email = data.email.strip().lower()
+    requested_role = normalize_role(data.appraisal_role or "faculty")
+
+    # Determine whether an authenticated privileged user is creating this account
+    # (e.g. a Director creating an HOD via CreateHodForm).
+    created_by_privileged = False
+    if authorization:
+        caller = await get_current_user(authorization=authorization, db=db)
+        caller_roles = set(caller.roles)
+        if caller_roles & {"super_admin", "developer"}:
+            if requested_role in {"developer"} and "developer" not in caller_roles:
+                raise HTTPException(status_code=403, detail="Not authorized to create this role.")
+            created_by_privileged = True
+        elif "admin" in caller_roles:
+            if requested_role in {"super_admin", "developer", "admin"}:
+                raise HTTPException(status_code=403, detail="Not authorized to create administrative roles.")
+            created_by_privileged = True
+        elif caller_roles & {"director", "dean", "vc"}:
+            if requested_role != "hod" and requested_role not in PUBLIC_REGISTRATION_ROLES:
+                raise HTTPException(
+                    status_code=403,
+                    detail="You are only authorized to create HOD or faculty accounts."
+                )
+            if "director" in caller_roles and not (caller_roles & {"dean", "vc"}):
+                req_school = normalize_school(data.school)
+                dir_schools = {normalize_school(s) for s in (caller.assigned_schools or []) if s}
+                if req_school and dir_schools and req_school not in dir_schools:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Directors can only create accounts within their assigned school."
+                    )
+            created_by_privileged = True
+        else:
+            if requested_role not in PUBLIC_REGISTRATION_ROLES:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Self-registration is only permitted for faculty and non-teaching staff accounts."
+                )
+    else:
+        if os.getenv("ALLOW_REGISTRATIONS", "true").lower() == "false":
+            raise HTTPException(
+                status_code=403,
+                detail="Public registration is currently disabled. Please contact your administrator."
+            )
+        if requested_role not in PUBLIC_REGISTRATION_ROLES:
+            raise HTTPException(
+                status_code=403,
+                detail="Self-registration is only permitted for faculty and non-teaching staff accounts."
+            )
+
+    existing = await get_faculty_by_email(db, clean_email)
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
 
     new_user = FacultyProfile(
-        email=data.email,
+        email=clean_email,
         password_hash=get_password_hash(data.password),
         full_name=data.full_name,
-        appraisal_role=data.appraisal_role,
+        appraisal_role=requested_role,
         school=data.school,
         department=data.department,
         designation=data.designation,
@@ -299,23 +372,24 @@ async def register(data: FacultyProfileCreate, db: AsyncSession = Depends(get_db
         phone=data.phone,
         qualification=data.qualification,
         teaching_experience=data.teaching_experience,
-        is_verified=False
+        is_verified=created_by_privileged,
     )
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
 
-    verify_token = create_access_token(
-        {"sub": str(new_user.id), "email": new_user.email, "purpose": "email_verification"},
-        expires_delta=timedelta(hours=24),
-    )
-    try:
-        await send_verification_email(new_user.email, verify_token)
-    except Exception as e:
-        logger.error(f"Failed to send verification email to {new_user.email}: {e}")
+    if not created_by_privileged:
+        verify_token = create_access_token(
+            {"sub": str(new_user.id), "email": new_user.email, "purpose": "email_verification"},
+            expires_delta=timedelta(hours=24),
+        )
+        try:
+            await send_verification_email(new_user.email, verify_token)
+        except Exception as e:
+            logger.error(f"Failed to send verification email to {new_user.email}: {e}")
 
     return {
-        "message": "Registration successful. Please check your email to verify your account.",
+        "message": "Account created successfully." if created_by_privileged else "Registration successful. Please check your email to verify your account.",
         "email": new_user.email
     }
 
@@ -325,6 +399,9 @@ async def verify_email(token: str, db: AsyncSession = Depends(get_db)):
     try:
         logger.info("Email verification attempt started.")
         payload = decode_access_token(token)
+        if payload.get("purpose") != "email_verification":
+            logger.warning("Email verification failed: Invalid token purpose.")
+            return RedirectResponse(url=f"{frontend_login_url}?error=invalid_token")
         email = payload.get("email")
         if not email:
             logger.warning("Email verification failed: No email in token.")
@@ -384,8 +461,10 @@ async def upload_profile_picture(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db)
 ):
-    filename = file.filename or "profile.png"
-    safe_name = filename.replace(" ", "_")
+    raw_name = os.path.basename((file.filename or "profile.png").replace("\\", "/"))
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name).lstrip(".")
+    if not safe_name:
+        safe_name = "profile.png"
     ext = os.path.splitext(safe_name.lower())[1].lstrip(".")
     if ext not in ["jpg", "jpeg", "png", "webp"]:
         raise HTTPException(
@@ -396,8 +475,13 @@ async def upload_profile_picture(
     import aiofiles
     import hashlib
     
-    # Read bytes
+    # Read bytes with size limit
     raw_bytes = await file.read()
+    if len(raw_bytes) > MAX_PROFILE_PICTURE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail="Profile picture exceeds maximum allowed size of 5 MB."
+        )
     content_hash = hashlib.sha256(raw_bytes).hexdigest()
     content_type = file.content_type or f"image/{ext}"
     
@@ -410,11 +494,16 @@ async def upload_profile_picture(
     object_key = f"profile_pictures/{content_hash}_{safe_name}"
     
     if use_local_storage or not gcp_bucket_name:
-        # Local storage fallback
-        target_dir = os.path.join(local_storage_dir, "profile_pictures")
+        # Local storage fallback with strict path containment
+        base_dir = Path(local_storage_dir).resolve()
+        target_dir = (base_dir / "profile_pictures").resolve()
+        if not target_dir.is_relative_to(base_dir):
+            raise HTTPException(status_code=400, detail="Invalid storage path.")
         os.makedirs(target_dir, exist_ok=True)
-        local_path = os.path.join(target_dir, f"{content_hash}_{safe_name}")
-        if not os.path.exists(local_path):
+        local_path = (target_dir / f"{content_hash}_{safe_name}").resolve()
+        if not local_path.is_relative_to(target_dir):
+            raise HTTPException(status_code=400, detail="Invalid file path.")
+        if not local_path.exists():
             async with aiofiles.open(local_path, "wb") as fh:
                 await fh.write(raw_bytes)
         file_url = f"/api/v1/upload/view/profile_pictures/{content_hash}_{safe_name}"

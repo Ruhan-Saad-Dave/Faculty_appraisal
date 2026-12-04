@@ -50,6 +50,7 @@ from collections import defaultdict
 import csv
 import io
 import os
+import re
 import logging
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,9 @@ EDITABLE_ENV_KEYS = frozenset({
     "MAINTENANCE_MODE", "ALLOW_REGISTRATIONS", "EMAIL_NOTIFICATIONS",
     "DEBUG_LOGGING", "TWO_FACTOR_AUTH", "SESSION_TIMEOUT", "AUDIT_LOGGING",
 })
+
+SECRET_ENV_KEYS = frozenset({"MAIL_PASSWORD", "RESEND_API_KEY", "SENDGRID_API_KEY"})
+_SECRET_MASK = "********"
 
 VALID_ROLES = frozenset({
     "faculty", "non_teaching_staff", "staff", "hod", "reporting_officer",
@@ -203,7 +207,14 @@ async def get_config(current_user: CurrentUser):
     if not env_path.exists():
         return {}
     values = dotenv_values(env_path)
-    return {k: v for k, v in values.items() if k in EDITABLE_ENV_KEYS}
+    result = {}
+    for k, v in values.items():
+        if k in EDITABLE_ENV_KEYS:
+            if k in SECRET_ENV_KEYS and v:
+                result[k] = _SECRET_MASK
+            else:
+                result[k] = v
+    return result
 
 
 @router.put("/config")
@@ -220,13 +231,23 @@ async def update_config(current_user: CurrentUser, data: dict):
     if not env_path.exists():
         env_path.touch()
 
+    updated_keys = []
     for key, value in data.items():
-        set_key(str(env_path), key, str(value))
-        os.environ[key] = str(value)  # apply in-process immediately
+        str_val = "" if value is None else str(value)
+        if "\n" in str_val or "\r" in str_val:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid newline character in value for '{key}'.",
+            )
+        if key in SECRET_ENV_KEYS and str_val == _SECRET_MASK:
+            continue
+        set_key(str(env_path), key, str_val)
+        os.environ[key] = str_val  # apply in-process immediately
+        updated_keys.append(key)
 
     return {
         "message": "Config updated. Changes to email/URL settings take effect immediately. Storage and auth settings require a server restart.",
-        "updated": list(data.keys()),
+        "updated": updated_keys,
     }
 
 
@@ -1987,6 +2008,153 @@ async def backup_database(
     )
 
 
+_PG_DUMP_RESTRICT_RE = re.compile(r"^\s*\\(restrict|unrestrict)\s+[A-Za-z0-9]+\s*$")
+_COPY_STDIN_RE = re.compile(r"^\s*COPY\s+.+\s+FROM\s+stdin;\s*$", re.IGNORECASE)
+_DANGEROUS_SQL_PATTERNS = (
+    re.compile(r"\bCOPY\b[^;]*\bPROGRAM\b", re.IGNORECASE),
+    re.compile(r"\b(lo_import|lo_export|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|pg_write_file)\s*\(", re.IGNORECASE),
+    re.compile(r"\bLANGUAGE\s+['\"]?(c|plpython3?u|plperlu|plsh|pltclu)\b", re.IGNORECASE),
+)
+MAX_SQL_RESTORE_BYTES = 200 * 1024 * 1024  # 200 MB
+MAX_ZIP_RESTORE_BYTES = 500 * 1024 * 1024  # 500 MB
+MAX_ZIP_RESTORE_FILES = 10_000
+
+
+def _validate_sql_dump_safe(file_path: str) -> None:
+    """
+    Validate an uploaded plain-SQL dump before passing it to psql -f.
+    Blocks psql meta-command RCE (\\!, \\i, \\copy, \\o, \\gexec, \\setenv, etc.)
+    and dangerous server-side SQL execution (COPY ... PROGRAM, lo_import/export,
+    untrusted procedural languages).
+    """
+    file_size = os.path.getsize(file_path)
+    if file_size == 0:
+        raise ValueError("Uploaded SQL file is empty.")
+    if file_size > MAX_SQL_RESTORE_BYTES:
+        raise ValueError("Uploaded SQL file exceeds the 200 MB size limit.")
+
+    in_copy = False
+    in_single = False
+    in_double = False
+    in_block_comment = False
+    dollar_tag: Optional[str] = None
+    in_escape_str = False
+    stmt_buf: list[str] = []
+
+    def _flush_stmt():
+        if not stmt_buf:
+            return
+        stmt = "".join(stmt_buf)
+        stmt_buf.clear()
+        for pat in _DANGEROUS_SQL_PATTERNS:
+            if pat.search(stmt):
+                raise ValueError("SQL dump contains forbidden server-side execution statement.")
+
+    with open(file_path, "r", encoding="utf-8", errors="strict") as fh:
+        for line_no, line in enumerate(fh, 1):
+            if in_copy:
+                if line.strip() == r"\.":
+                    in_copy = False
+                continue
+
+            if not (in_single or in_double or in_block_comment or dollar_tag):
+                if _PG_DUMP_RESTRICT_RE.match(line):
+                    continue
+                if _COPY_STDIN_RE.match(line):
+                    _flush_stmt()
+                    in_copy = True
+                    continue
+
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if in_block_comment:
+                    if ch == "*" and i + 1 < n and line[i + 1] == "/":
+                        in_block_comment = False
+                        i += 2
+                        continue
+                    i += 1
+                    continue
+
+                if dollar_tag is not None:
+                    if line.startswith(dollar_tag, i):
+                        i += len(dollar_tag)
+                        dollar_tag = None
+                        continue
+                    i += 1
+                    continue
+
+                if in_single:
+                    if in_escape_str and ch == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if ch == "'":
+                        if i + 1 < n and line[i + 1] == "'":
+                            i += 2
+                            continue
+                        in_single = False
+                        in_escape_str = False
+                    i += 1
+                    continue
+
+                if in_double:
+                    if ch == '"':
+                        if i + 1 < n and line[i + 1] == '"':
+                            i += 2
+                            continue
+                        in_double = False
+                    i += 1
+                    continue
+
+                # Outside strings and comments:
+                if ch == "-" and i + 1 < n and line[i + 1] == "-":
+                    break  # rest of line is a SQL line comment
+                if ch == "/" and i + 1 < n and line[i + 1] == "*":
+                    in_block_comment = True
+                    i += 2
+                    continue
+                if ch == "\\":
+                    raise ValueError(
+                        f"Forbidden psql meta-command detected on line {line_no}. "
+                        "Only standard SQL statements and pg_dump COPY blocks are allowed."
+                    )
+                if ch in ("e", "E") and i + 1 < n and line[i + 1] == "'" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+                    in_single = True
+                    in_escape_str = True
+                    stmt_buf.append(" ")
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_single = True
+                    in_escape_str = False
+                    stmt_buf.append(" ")
+                    i += 1
+                    continue
+                if ch == '"':
+                    in_double = True
+                    stmt_buf.append(ch)
+                    i += 1
+                    continue
+                if ch == "$":
+                    m = re.match(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$", line[i:])
+                    if m:
+                        dollar_tag = m.group(0)
+                        stmt_buf.append(" ")
+                        i += len(dollar_tag)
+                        continue
+                if ch == ";":
+                    stmt_buf.append(ch)
+                    _flush_stmt()
+                    i += 1
+                    continue
+
+                stmt_buf.append(ch)
+                i += 1
+
+    _flush_stmt()
+
+
 @router.post("/restore/db")
 async def restore_database(
     current_user: CurrentUser,
@@ -2006,7 +2174,7 @@ async def restore_database(
     
     _check_super_admin(current_user)
     
-    if not file.filename.endswith(".sql"):
+    if not file.filename or not file.filename.lower().endswith(".sql"):
         raise HTTPException(status_code=400, detail="Only .sql files are allowed")
         
     try:
@@ -2021,6 +2189,15 @@ async def restore_database(
     try:
         with open(temp_file_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
+
+        # Validate the SQL dump BEFORE wiping any tables or executing psql
+        try:
+            await asyncio.to_thread(_validate_sql_dump_safe, temp_file_path)
+        except (ValueError, UnicodeDecodeError) as val_err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Rejected unsafe or invalid SQL backup file: {val_err}"
+            )
             
         env = os.environ.copy()
         if params["password"]:
@@ -2195,12 +2372,13 @@ async def restore_uploads(
     
     _check_super_admin(current_user)
     
-    if not file.filename.endswith(".zip"):
+    if not file.filename or not file.filename.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip files are allowed")
         
     uploads_dir = os.getenv("LOCAL_STORAGE_DIR", "./uploads")
     if not os.path.exists(uploads_dir):
         os.makedirs(uploads_dir, exist_ok=True)
+    uploads_root = Path(uploads_dir).resolve()
         
     temp_dir = tempfile.gettempdir()
     temp_zip_path = os.path.join(temp_dir, f"restore_{uuid.uuid4().hex}.zip")
@@ -2211,11 +2389,52 @@ async def restore_uploads(
             shutil.copyfileobj(file.file, f)
             
         def _extract_zip():
-            with zipfile.ZipFile(temp_zip_path, 'r') as zipf:
-                zipf.extractall(uploads_dir)
+            from src.api.v1.upload import ALLOWED_UPLOAD_EXTENSIONS
+            total_size = 0
+            file_count = 0
+            with zipfile.ZipFile(temp_zip_path, "r") as zipf:
+                infos = zipf.infolist()
+                if len(infos) > MAX_ZIP_RESTORE_FILES:
+                    raise ValueError("Zip archive contains too many entries.")
+                # First pass: validate every archive entry before writing anything
+                validated_entries = []
+                for info in infos:
+                    member_name = info.filename.replace("\\", "/")
+                    if not member_name or member_name.startswith("/") or ".." in member_name.split("/"):
+                        raise ValueError(f"Unsafe zip entry path rejected: {info.filename}")
+                    # Reject symlinks
+                    if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                        raise ValueError(f"Symlink entries are not allowed in zip backup: {info.filename}")
+                    dest_path = (uploads_root / member_name).resolve()
+                    if not dest_path.is_relative_to(uploads_root):
+                        raise ValueError(f"Zip Slip path traversal detected: {info.filename}")
+                    if info.is_dir():
+                        validated_entries.append((info, dest_path, True))
+                        continue
+                    ext = dest_path.suffix.lower()
+                    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                        raise ValueError(f"Disallowed file type '{ext or 'unknown'}' in zip backup: {info.filename}")
+                    total_size += info.file_size
+                    file_count += 1
+                    if total_size > MAX_ZIP_RESTORE_BYTES or file_count > MAX_ZIP_RESTORE_FILES:
+                        raise ValueError("Zip backup exceeds maximum allowed size or file count.")
+                    validated_entries.append((info, dest_path, False))
+
+                # Second pass: safely extract validated entries
+                for info, dest_path, is_dir in validated_entries:
+                    if is_dir:
+                        dest_path.mkdir(parents=True, exist_ok=True)
+                    else:
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        with zipf.open(info, "r") as src_f, open(dest_path, "wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
 
         await asyncio.to_thread(_extract_zip)
             
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=f"Invalid zip backup: {str(ve)}")
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid zip archive.")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to extract zip backup: {str(e)}")
     finally:
