@@ -1,6 +1,6 @@
 # Faculty Appraisal System — CLAUDE.md
 
-> **New Maintainers & AI Agents:** Also read [`Docs/HANDOVER_GUIDE.md`](Docs/HANDOVER_GUIDE.md) (system overview, Agile workflow, 10 past mistakes) and [`Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md`](Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md) (Docker deploy & recovery commands).
+> **New Maintainers & AI Agents:** Also read [`Docs/HANDOVER_GUIDE.md`](Docs/HANDOVER_GUIDE.md) (system overview, Agile workflow, 10 past mistakes), [`Docs/DYNAMIC_FORM_BUILDER_GUIDE.md`](Docs/DYNAMIC_FORM_BUILDER_GUIDE.md) (custom forms & multi-year preservation), and [`Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md`](Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md) (Docker deploy & recovery commands).
 
 ## Project Overview
 Async FastAPI backend for a multi-school faculty appraisal system at DYP University. Supports 8 schools, 5-level role hierarchy, two appraisal form types (teaching + non-teaching), and dual cloud/on-premise deployment.

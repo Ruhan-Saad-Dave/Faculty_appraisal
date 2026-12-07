@@ -590,64 +590,65 @@ async def test_dynamic_registrar_part_sections_edit_persistence():
 
     # 2. Registrar acts:
     app.dependency_overrides[get_current_user] = lambda: User(id="reg-id", email="registrar@test.com", roles=["registrar"])
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # A. Non-dict sections -> 400
-        res_invalid_type = await client.post(
-            f"/api/v1/dashboard/part-d-release/{fac_email}",
-            json={
-                "registrar_part_d_score": 15.0,
-                "academic_year": academic_year,
-                "sections": ["not", "a", "dict"]
-            }
-        )
-        assert res_invalid_type.status_code == 400
+    try:
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # A. Non-dict sections -> rejected (422 Pydantic validation or 400)
+            res_invalid_type = await client.post(
+                f"/api/v1/dashboard/part-d-release/{fac_email}",
+                json={
+                    "registrar_part_d_score": 15.0,
+                    "academic_year": academic_year,
+                    "sections": ["not", "a", "dict"]
+                }
+            )
+            assert res_invalid_type.status_code in (400, 422)
 
-        # B. Unauthorized section code -> 400
-        res_unauth = await client.post(
-            f"/api/v1/dashboard/part-d-release/{fac_email}",
-            json={
-                "registrar_part_d_score": 15.0,
-                "academic_year": academic_year,
-                "sections": {"unauthorized_section_xyz": [{"col1": "hacked"}]}
-            }
-        )
-        assert res_unauth.status_code == 400
-        assert "Unauthorized section" in res_unauth.json()["detail"]
+            # B. Unauthorized section code -> 400
+            res_unauth = await client.post(
+                f"/api/v1/dashboard/part-d-release/{fac_email}",
+                json={
+                    "registrar_part_d_score": 15.0,
+                    "academic_year": academic_year,
+                    "sections": {"unauthorized_section_xyz": [{"col1": "hacked"}]}
+                }
+            )
+            assert res_unauth.status_code == 400
+            assert "Unauthorized section" in res_unauth.json()["detail"]
 
-        # C. Valid release with edited section
-        edited_rows = [{"col1": "registrar updated value", "verified": True}]
-        res_ok = await client.post(
-            f"/api/v1/dashboard/part-d-release/{fac_email}",
-            json={
-                "registrar_part_d_score": 18.0,
-                "academic_year": academic_year,
-                "remarks": "Reviewed and updated by Registrar",
-                "sections": {sec_code: edited_rows}
-            }
-        )
-        assert res_ok.status_code == 200
-        assert res_ok.json()["part_d_status"] == "released"
-        assert res_ok.json()["part_d_total"] == 18.0
+            # C. Valid release with edited section
+            edited_rows = [{"col1": "registrar updated value", "verified": True}]
+            res_ok = await client.post(
+                f"/api/v1/dashboard/part-d-release/{fac_email}",
+                json={
+                    "registrar_part_d_score": 18.0,
+                    "academic_year": academic_year,
+                    "remarks": "Reviewed and updated by Registrar",
+                    "sections": {sec_code: edited_rows}
+                }
+            )
+            assert res_ok.status_code == 200
+            assert res_ok.json()["part_d_status"] == "released"
+            assert res_ok.json()["part_d_total"] == 18.0
 
-        # 3. GET /dashboard/faculty/{email} returns the updated section under payload.form
-        res_fac = await client.get(f"/api/v1/dashboard/faculty/{fac_email}?academic_year={academic_year}")
-        assert res_fac.status_code == 200
-        fac_data = res_fac.json()
-        assert fac_data["payload"]["form"][sec_code] == edited_rows
+            # 3. GET /dashboard/faculty/{email} returns the updated section under payload.form
+            res_fac = await client.get(f"/api/v1/dashboard/faculty/{fac_email}?academic_year={academic_year}")
+            assert res_fac.status_code == 200
+            fac_data = res_fac.json()
+            assert fac_data["payload"]["form"][sec_code] == edited_rows
 
-        # 4. Verify AppraisalReview has registrar_edited_sections
-        reg_review = next((r for r in fac_data["reviews"] if r["reviewer_role"] == "registrar"), None)
-        assert reg_review is not None
-        assert reg_review["section_scores"]["registrar_edited_sections"] == {sec_code: edited_rows}
-
-    # Cleanup
-    app.dependency_overrides.clear()
-    async with AsyncSessionLocal() as db:
-        await db.execute(delete(Declaration).where(Declaration.faculty_email == fac_email))
-        await db.execute(delete(AppraisalSnapshot).where(AppraisalSnapshot.faculty_email == fac_email))
-        await db.execute(delete(AppraisalReview).where(AppraisalReview.faculty_email == fac_email))
-        await db.execute(delete(FormSectionDefinition).where(FormSectionDefinition.form_family == fam))
-        await db.execute(delete(FacultyProfile).where(FacultyProfile.email == fac_email))
-        await db.commit()
-    invalidate_form_schema_cache(fam)
+            # 4. Verify AppraisalReview has registrar_edited_sections
+            reg_review = next((r for r in fac_data["reviews"] if r["reviewer_role"] == "registrar"), None)
+            assert reg_review is not None
+            assert reg_review["section_scores"]["registrar_edited_sections"] == {sec_code: edited_rows}
+    finally:
+        # Always clear dependency overrides even on assertion failure
+        app.dependency_overrides.clear()
+        async with AsyncSessionLocal() as db:
+            await db.execute(delete(Declaration).where(Declaration.faculty_email == fac_email))
+            await db.execute(delete(AppraisalSnapshot).where(AppraisalSnapshot.faculty_email == fac_email))
+            await db.execute(delete(AppraisalReview).where(AppraisalReview.faculty_email == fac_email))
+            await db.execute(delete(FormSectionDefinition).where(FormSectionDefinition.form_family == fam))
+            await db.execute(delete(FacultyProfile).where(FacultyProfile.email == fac_email))
+            await db.commit()
+        invalidate_form_schema_cache(fam)
 

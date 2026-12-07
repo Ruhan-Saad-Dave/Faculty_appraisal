@@ -155,6 +155,7 @@ The following items are **intentionally excluded from Git**. Outgoing maintainer
 ---
 
 ## 6. Further Reading
+- **[Dynamic Form Builder & Multi-Year Data Preservation Guide](DYNAMIC_FORM_BUILDER_GUIDE.md)** — How custom forms work across all 3 repos, annual form rollout playbook, and multi-year preservation gotchas.
 - **[Testing, Docker Deployment & Emergency Runbook](TESTING_AND_DEPLOYMENT_RUNBOOK.md)** — Exact commands for testing, building, deploying, backing up, and fixing outages.
 - **[Security Postmortem & Engineering Guardrails](SECURITY_POSTMORTEM_AND_GUARDRAILS.md)** — Deep dive on every security invariant and how to test them.
 - **[Developer Architecture Guide](DEVELOPER_GUIDE.md)** & **[API Reference](frontend_api_reference.md)** — Detailed code and API documentation.
