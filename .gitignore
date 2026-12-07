@@ -11,6 +11,11 @@ api_docs.zip
 .claude.zip
 error.txt
 db_backup_*.sql
+db_backup.sql
 *_backup*.sql
 backup_*.sql
+db_migration_*.sql
 *.dump
+*.xlsx
+*.xls
+continue.txt
