@@ -52,7 +52,9 @@ The system is optimized for **Google Cloud Run**:
 - 
 
 ## 📚 Documentation
-- [Security Postmortem & Engineering Guardrails (Dec 2026)](Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md)
+- **[Start Here: Project Handover, Agile Workflow & Past Mistakes Guide](Docs/HANDOVER_GUIDE.md)**
+- **[Testing, Docker Deployment & Operations Runbook](Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md)**
+- **[Security Postmortem & Engineering Guardrails (Dec 2026)](Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md)**
 - [Migration & Portability Strategy](Docs/MIGRATION_STRATEGY.md)
 - [API V1 Reference](Docs/API_V1_REFERENCE.md)
 - [Developer Architecture Guide](Docs/DEVELOPER_GUIDE.md)
