@@ -6,7 +6,8 @@ Read these guides **before** modifying code, migrations, Docker config, or deplo
 2. **[`Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md`](Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md)** — Local `pytest` commands, Docker build/run commands (Prod & Test), post-deploy security checks, and DB/lock troubleshooting.
 3. **[`Docs/DYNAMIC_FORM_BUILDER_GUIDE.md`](Docs/DYNAMIC_FORM_BUILDER_GUIDE.md)** — Dynamic Form Builder architecture, annual form update playbook, and multi-year data preservation gotchas.
 4. **[`Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md`](Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md)** — Mandatory security invariants (public registration, email verification, `psql` restore RCE/deadlock, file upload path traversal, Zip Slip, secret masking).
-5. **[`CLAUDE.md`](CLAUDE.md)** — Source layout, boundaries (do **not** touch `admin_ui/`), key SQLAlchemy/FastAPI patterns, and commit style.
+5. **[`Docs/LOCAL_DEMO_SETUP.md`](Docs/LOCAL_DEMO_SETUP.md)** — Zero-Postgres localhost demo quickstart (`python scripts/local_demo/run_backend.py`) with auto-seeded 2-year synthetic dummy DB (`2025-2026` & `2026-2027`) and 25 demo accounts.
+6. **[`CLAUDE.md`](CLAUDE.md)** — Source layout, boundaries (do **not** touch `admin_ui/`), key SQLAlchemy/FastAPI patterns, and commit style.
 
 ## Non-Negotiable Rules for Any Human or AI Contributor
 - **Never commit secrets, `.env*` files, `.sql` backups, `.xlsx` sheets, or raw VM IPs.**

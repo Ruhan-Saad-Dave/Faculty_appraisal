@@ -19,3 +19,8 @@ db_migration_*.sql
 *.xlsx
 *.xls
 continue.txt
+
+# Generated local demo SQLite DB & dummy uploads (re-created via scripts/local_demo/seed_demo_db.py)
+scripts/local_demo/demo.db
+scripts/local_demo/demo.db-*
+scripts/local_demo/uploads/

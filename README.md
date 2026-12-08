@@ -53,6 +53,7 @@ The system is optimized for **Google Cloud Run**:
 
 ## 📚 Documentation
 - **[Start Here: Project Handover, Agile Workflow & Past Mistakes Guide](Docs/HANDOVER_GUIDE.md)**
+- **[Localhost Demo & Zero-Postgres Quickstart Guide (Dummy DB Seeder)](Docs/LOCAL_DEMO_SETUP.md)**
 - **[Dynamic Form Builder & Multi-Year Data Preservation Guide](Docs/DYNAMIC_FORM_BUILDER_GUIDE.md)**
 - **[Testing, Docker Deployment & Operations Runbook](Docs/TESTING_AND_DEPLOYMENT_RUNBOOK.md)**
 - **[Security Postmortem & Engineering Guardrails (Dec 2026)](Docs/SECURITY_POSTMORTEM_AND_GUARDRAILS.md)**
