@@ -177,6 +177,15 @@ async def create_department(
     await db.commit()
     await db.refresh(new_dept)
 
+    from src.setup.activity_logger import log_admin_action
+    await log_admin_action(
+        type="department_created",
+        title="Department Created",
+        detail=f"Department '{new_dept.name}' created under {new_dept.school_code} by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"school": new_dept.school_code, "department": new_dept.name},
+    )
+
     return {
         "id": str(new_dept.id),
         "name": new_dept.name,
@@ -233,6 +242,15 @@ async def delete_department(
 
     dept.status = "inactive"
     await db.commit()
+
+    from src.setup.activity_logger import log_admin_action
+    await log_admin_action(
+        type="department_deleted",
+        title="Department Deactivated",
+        detail=f"Department '{dept.name}' under {norm_school} deactivated by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"school": norm_school, "department": dept.name},
+    )
 
     return {"message": "Department deactivated successfully."}
 
@@ -426,6 +444,17 @@ async def assign_hod(
 
     await db.commit()
     await db.refresh(assignment)
+
+    from src.setup.activity_logger import log_admin_action
+    await log_admin_action(
+        type="role_assigned",
+        title="HOD Assigned",
+        detail=f"Assigned {target_faculty.full_name} ({target_faculty.email}) as HOD of {dept.name} ({norm_school}) by {current_user.email}",
+        actor_email=current_user.email,
+        target_email=target_faculty.email,
+        academic_year=assignment.academic_year,
+        meta={"email": target_faculty.email, "role": "hod", "school": norm_school, "department": dept.name},
+    )
 
     return {
         "assignment_id": str(assignment.id),

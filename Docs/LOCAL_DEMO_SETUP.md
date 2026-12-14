@@ -10,10 +10,11 @@ This guide lets any new developer, intern, or AI agent spin up the **entire PBAS
 ## Prerequisites
 - **Python 3.11+** (with backend dependencies installed: `pip install -r requirements.txt` or `uv sync`, plus `aiosqlite` and `reportlab`)
 - **Node.js 20+** and `npm`
-- All 3 repositories cloned side by side:
+- All 4 repositories cloned side by side:
   - `Faculty_appraisal` (FastAPI backend)
   - `Appraisal-form-2.0` (React 19 Faculty & Reviewer Portal)
   - `pbas_admin` (React Admin Panel)
+  - `Faculty_appraisal_Analytics` *(optional — HR Executive & Research Analytics Portal)*
 
 ---
 
@@ -85,25 +86,50 @@ The backend will be live at:
 
 ---
 
+## Step 4 — Start the HR & Research Analytics Portal (Optional, Port `8080`)
+
+The Analytics portal reads directly from the same `demo.db` (or PostgreSQL in production) and supports both **HR Executive Appraisal Reports** (including Dynamic Form & Non-Teaching breakdowns + 4-sheet Excel export) and **Research Output Analytics**.
+
+1. Build the frontend once (or run Vite dev server):
+   ```powershell
+   cd Faculty_appraisal_Analytics\frontend
+   npm.cmd install
+   npm.cmd run build
+   ```
+2. Start the Analytics FastAPI server pointing at `demo.db` (set `JWT_SECRET_KEY` to match `Faculty_appraisal` so one-click Admin → HR Analytics token handoff works seamlessly):
+   ```powershell
+   cd Faculty_appraisal_Analytics
+   $env:DATABASE_URL = "sqlite:///C:/Users/HEllo/PBAS/Faculty_appraisal/scripts/local_demo/demo.db"
+   $env:JWT_SECRET_KEY = "local-demo-secret-key-not-for-prod"
+   $env:ENVIRONMENT = "development"
+   uvicorn app.main:app --host 127.0.0.1 --port 8080
+   ```
+   *(Replace the SQLite path with your local path to `Faculty_appraisal/scripts/local_demo/demo.db`.)*
+3. Open **http://localhost:8080/Analytics** and sign in with `hr@demo.dypiu.ac.in` / `Demo@1234` (or launch directly via **HR Analytics → Open HR Portal** in the Admin Panel sidebar).
+
+---
+
 ## What Is Seeded in the Dummy Database
 
-- **All 10 Official Schools:** `SoCSEA`, `SoBB`, `SoCE`, `SoEMR` (with HOD-track departments), `SoCM`, `SoMCS` (`FORM_B`), `SoHSS` (`FORM_B`), `SoD` (`FORM_C`), `SoAA` (`FORM_C`), and `CISR`.
+- **All 10 Official Schools:** `SoCSEA`, `SoBB` *(assigned to custom Dynamic Form `custom_sobb_2026`)*, `SoCE`, `SoEMR` (with HOD-track departments), `SoCM`, `SoMCS` (`FORM_B`), `SoHSS` (`FORM_B`), `SoD` (`FORM_C`), `SoAA` (`FORM_C`), and `CISR`.
+- **Dynamic Form Builder Showcase (`custom_sobb_2026`):** Pre-built 4-section custom appraisal form (*Bio-Engineering & Innovation Appraisal (2026-27)*) featuring repeatable tables with dropdowns & file proof uploads, a **Matrix KPI table**, and a **Registrar-only Part C** — assigned to `SoBB` with both an **editable Draft** faculty account and a **Submitted** faculty account (plus finalized `2025-2026` legacy Standard data to prove multi-year preservation).
 - **Two Complete Academic Years:**
-  - **`2025-2026` (Past Year — Closed):** All 10 faculty members, 2 non-teaching staff, HOD, and Director have **finalized (`Reviewed`)** appraisals with historical scores, remarks, and proof PDFs — ideal for testing **Previous Year Report**, year-over-year comparisons, and Admin analytics.
-  - **`2026-2027` (Current Year — Open):** Appraisals span **every stage of the approval workflow** (Draft, Pending HOD, Pending Director, Pending Center Head, Pending Dean, Pending VC with Registrar Part D released, Finalized, HOD Rejected/Send-Back, plus Non-Teaching staff pending RO & Registrar).
+  - **`2025-2026` (Past Year — Closed):** All 13 faculty members, 2 non-teaching staff, HOD, and Director have **finalized (`Reviewed`)** appraisals with historical scores, remarks, and proof PDFs — ideal for testing **Previous Year Report**, year-over-year comparisons, and Admin analytics.
+  - **`2026-2027` (Current Year — Open):** Appraisals span **every stage of the approval workflow** (Draft / Editing Phase on both Standard and Dynamic forms, Pending HOD, Pending Director, Pending Center Head, Pending Dean, Pending VC with Registrar Part D released, Finalized, HOD Rejected/Send-Back, plus Non-Teaching staff pending RO & Registrar).
 - **Non-Teaching Workflows, Announcements, Feedback Tickets & Activity Logs** pre-populated.
 
 ---
 
 ## Synthetic Demo Accounts
 
-**Universal Password (all 25 accounts):** `Demo@1234` *(2FA disabled on localhost)*
+**Universal Password (all 30 accounts):** `Demo@1234` *(2FA disabled on localhost)*
 
-### Admin Panel (`http://localhost:5174/panel/`)
+### Admin Panel (`http://localhost:5174/panel/`) & HR Analytics (`http://localhost:8080/Analytics`)
 | Role | Email | Name | Best Used For |
 |---|---|---|---|
-| **Admin** | `admin@demo.dypiu.ac.in` | Ms. Meera Kulkarni | Stats (`2025-26` & `2026-27`), Users, Schools, Announcements, Dynamic Form Builder |
-| **Super Admin** | `superadmin@demo.dypiu.ac.in` | Dr. Vikram Deshmukh | System config & role management |
+| **Admin** | `admin@demo.dypiu.ac.in` | Ms. Meera Kulkarni | Stats (`2025-26` & `2026-27`), Users, Schools, Announcements, Dynamic Form Builder, Activity Monitor |
+| **Super Admin** | `superadmin@demo.dypiu.ac.in` | Dr. Vikram Deshmukh | System config, Security, & role management |
+| **HR Officer** | `hr@demo.dypiu.ac.in` | Ms. Nandini Rao | HR Executive Report, Dynamic Form & Non-Teaching analytics, Bottleneck tracker, 4-sheet Excel & PDF export |
 
 ### University Leadership (`http://localhost:5173`)
 | Role | Email | Name | Current Year (`2026-2027`) Queue |
@@ -117,6 +143,7 @@ The backend will be live at:
 | Role | Email | Name | School / Dept | Current Queue (`2026-2027`) |
 |---|---|---|---|---|
 | **Director (SoCSEA)** | `director.socsea@demo.dypiu.ac.in` | Dr. Pradeep Sharma | SoCSEA | `Dr. Aarav Mehta` (Pending Director) |
+| **Director (SoBB — Dynamic Form)** | `director.sobb@demo.dypiu.ac.in` | Dr. Sunita Deshmukh | SoBB | `Dr. Pranav Kulkarni` (Pending Director — `custom_sobb_2026`) |
 | **Director (SoD — Form C)** | `director.sod@demo.dypiu.ac.in` | Prof. Snehal Patwardhan | SoD | `Prof. Rhea Deshpande` (Pending Director) |
 | **Director (SoMCS — Form B)** | `director.somcs@demo.dypiu.ac.in` | Dr. Rohini Chitale | SoMCS | `Dr. Kabir Malhotra` |
 | **Director (SoEMR)** | `director.soemr@demo.dypiu.ac.in` | Dr. Mahesh Bhosale | SoEMR | Oversight of SoEMR faculty |
@@ -126,6 +153,9 @@ The backend will be live at:
 ### Faculty Accounts (`http://localhost:5173`)
 | Email | Name | School (Form) | `2025-2026` | `2026-2027` |
 |---|---|---|---|---|
+| `faculty.demo.edit@demo.dypiu.ac.in` | Dr. Devika Joshi | SoCSEA (Form A) | Reviewed | **Draft / Editing Phase** *(dedicated live-edit demo, pre-filled & unsubmitted)* |
+| `faculty.dynamic.edit@demo.dypiu.ac.in` | Dr. Ananya Deshpande | SoBB (**Dynamic Form** `custom_sobb_2026`) | Reviewed (Legacy Standard) | **Draft / Editing Phase** *(pre-filled dynamic tables + matrix + proofs, editable live!)* |
+| `faculty.dynamic.sub@demo.dypiu.ac.in` | Dr. Pranav Kulkarni | SoBB (**Dynamic Form** `custom_sobb_2026`) | Reviewed (Legacy Standard) | **Pending Director Review** *(submitted dynamic form)* |
 | `faculty.socsea2@demo.dypiu.ac.in` | Prof. Priya Iyer | SoCSEA (Form A) | Reviewed | **Draft** (edit, upload PDF & submit) |
 | `faculty.socsea1@demo.dypiu.ac.in` | Dr. Aarav Mehta | SoCSEA (Form A) | Reviewed | **Pending Director Review** |
 | `faculty.socsea3@demo.dypiu.ac.in` | Dr. Rohan Verma | SoCSEA (Form A) | Reviewed | **Pending Dean Review** |

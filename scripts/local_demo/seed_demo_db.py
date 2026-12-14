@@ -73,6 +73,8 @@ from src.models.core import (
     ReviewerSnapshot,
     AppraisalDocument,
     RoleAssignment,
+    FormSectionDefinition,
+    CustomSectionRow,
 )
 from src.models.non_teaching import (
     NonTeachingAppraisal,
@@ -488,7 +490,7 @@ async def seed_all():
         # 3. Seed all 10 official schools
         schools_data = [
             ("SoCSEA", "School of Computer Science & Applications", "engineering", False, True, ["director", "dean", "vc"], [], "standard", "standard", "FORM_A", "Standard Appraisal", 1),
-            ("SoBB", "School of Bio-Engineering & Bio Science", "engineering", False, True, ["director", "dean", "vc"], [], "standard", "standard", "FORM_A", "Standard Appraisal", 2),
+            ("SoBB", "School of Bio-Engineering & Bio Science", "engineering", False, True, ["director", "dean", "vc"], [], "custom_sobb_2026", "custom_sobb_2026", "custom_sobb_2026", "Bio-Engineering & Innovation Appraisal (2026-27)", 2),
             ("SoCE", "School of Continual Education", "engineering", False, True, ["director", "dean", "vc"], [], "standard", "standard", "FORM_A", "Standard Appraisal", 3),
             ("SoEMR", "School of Engineering, Management & Research", "engineering", True, True, ["hod", "director", "dean", "vc"], ["Mechanical Engineering", "Civil Engineering", "Chemical Engineering", "Semiconductor Engineering"], "standard", "standard", "FORM_A", "Standard Appraisal", 4),
             ("SoCM", "School of Commerce & Management", "non_engineering", False, True, ["director", "dean", "vc"], [], "standard", "standard", "FORM_A", "Standard Appraisal", 5),
@@ -547,6 +549,7 @@ async def seed_all():
             # Admins
             dict(email="superadmin@demo.dypiu.ac.in", full_name="Dr. Vikram Deshmukh", employee_id="DEMO-ADM-001", designation="Chief PBAS Administrator", qualification="Ph.D.", school="SoCSEA", department="Administration", appraisal_role="super_admin", teaching_experience="16 Years"),
             dict(email="admin@demo.dypiu.ac.in", full_name="Ms. Meera Kulkarni", employee_id="DEMO-ADM-002", designation="IQAC Coordinator", qualification="M.Tech", school="SoCSEA", department="IQAC", appraisal_role="admin", teaching_experience="10 Years"),
+            dict(email="hr@demo.dypiu.ac.in", full_name="Ms. Nandini Deshpande", employee_id="DEMO-HR-001", designation="HR Manager", qualification="MBA (HR)", school="Administration", department="Human Resources", appraisal_role="hr", teaching_experience="11 Years"),
             # University Leadership
             dict(email="vc@demo.dypiu.ac.in", full_name="Prof. Dr. Rajeshwar Rao", employee_id="DEMO-VC-001", designation="Vice Chancellor", qualification="Ph.D.", school="Administration", department="Vice Chancellor Office", appraisal_role="vc", teaching_experience="28 Years"),
             dict(email="registrar@demo.dypiu.ac.in", full_name="Dr. Sanjay Gokhale", employee_id="DEMO-REG-001", designation="Registrar", qualification="Ph.D.", school="Administration", department="Registrar Office", appraisal_role="registrar", teaching_experience="22 Years"),
@@ -557,9 +560,11 @@ async def seed_all():
             dict(email="director.soemr@demo.dypiu.ac.in", full_name="Dr. Mahesh Bhosale", employee_id="DEMO-DIR-002", designation="Director - SoEMR", qualification="Ph.D.", school="SoEMR", department="Engineering", appraisal_role="director", teaching_experience="19 Years"),
             dict(email="director.sod@demo.dypiu.ac.in", full_name="Prof. Snehal Patwardhan", employee_id="DEMO-DIR-003", designation="Director - SoD", qualification="M.Des", school="SoD", department="Design", appraisal_role="director", teaching_experience="15 Years"),
             dict(email="director.somcs@demo.dypiu.ac.in", full_name="Dr. Rohini Chitale", employee_id="DEMO-DIR-004", designation="Director - SoMCS", qualification="Ph.D.", school="SoMCS", department="Media & Communication", appraisal_role="director", teaching_experience="16 Years"),
+            dict(email="director.sobb@demo.dypiu.ac.in", full_name="Dr. Sunita Deshmukh", employee_id="DEMO-DIR-005", designation="Director - SoBB", qualification="Ph.D.", school="SoBB", department="Bio-Engineering", appraisal_role="director", teaching_experience="17 Years"),
             dict(email="hod.mech@demo.dypiu.ac.in", full_name="Dr. Vivek Pawar", employee_id="DEMO-HOD-001", designation="Head of Department", qualification="Ph.D.", school="SoEMR", department="Mechanical Engineering", appraisal_role="hod", teaching_experience="15 Years"),
             dict(email="centerhead.cisr@demo.dypiu.ac.in", full_name="Dr. Siddharth Menon", employee_id="DEMO-CH-001", designation="Center Head - CISR", qualification="Ph.D.", school="CISR", department="Interdisciplinary Research", appraisal_role="center_head", teaching_experience="17 Years"),
-            # Faculty (SoCSEA - 5 faculty covering every status!)
+            # Faculty (SoCSEA - 6 faculty covering every status + dedicated presentation editable draft!)
+            dict(email="faculty.demo.edit@demo.dypiu.ac.in", full_name="Dr. Devika Joshi", employee_id="DEMO-FAC-106", designation="Associate Professor", qualification="Ph.D.", school="SoCSEA", department="Computer Science", appraisal_role="faculty", teaching_experience="10 Years"),
             dict(email="faculty.socsea1@demo.dypiu.ac.in", full_name="Dr. Aarav Mehta", employee_id="DEMO-FAC-101", designation="Associate Professor", qualification="Ph.D.", school="SoCSEA", department="Computer Science", appraisal_role="faculty", teaching_experience="11 Years"),
             dict(email="faculty.socsea2@demo.dypiu.ac.in", full_name="Prof. Priya Iyer", employee_id="DEMO-FAC-102", designation="Assistant Professor", qualification="M.Tech", school="SoCSEA", department="Computer Science", appraisal_role="faculty", teaching_experience="6 Years"),
             dict(email="faculty.socsea3@demo.dypiu.ac.in", full_name="Dr. Rohan Verma", employee_id="DEMO-FAC-103", designation="Associate Professor", qualification="Ph.D.", school="SoCSEA", department="Data Science", appraisal_role="faculty", teaching_experience="9 Years"),
@@ -572,6 +577,9 @@ async def seed_all():
             dict(email="faculty.sod1@demo.dypiu.ac.in", full_name="Prof. Rhea Deshpande", employee_id="DEMO-FAC-301", designation="Assistant Professor", qualification="M.Des", school="SoD", department="Product Design", appraisal_role="faculty", teaching_experience="7 Years"),
             dict(email="faculty.somcs1@demo.dypiu.ac.in", full_name="Dr. Kabir Malhotra", employee_id="DEMO-FAC-401", designation="Associate Professor", qualification="Ph.D.", school="SoMCS", department="Digital Media", appraisal_role="faculty", teaching_experience="12 Years"),
             dict(email="faculty.cisr1@demo.dypiu.ac.in", full_name="Dr. Tanvi Banerjee", employee_id="DEMO-FAC-501", designation="Research Fellow", qualification="Ph.D.", school="CISR", department="Interdisciplinary Research", appraisal_role="faculty", teaching_experience="8 Years"),
+            # Faculty (SoBB - Dynamic Form Builder custom_sobb_2026 showcase!)
+            dict(email="faculty.dynamic.edit@demo.dypiu.ac.in", full_name="Dr. Ananya Deshpande", employee_id="DEMO-FAC-601", designation="Associate Professor", qualification="Ph.D.", school="SoBB", department="Bio-Engineering", appraisal_role="faculty", teaching_experience="9 Years"),
+            dict(email="faculty.dynamic.sub@demo.dypiu.ac.in", full_name="Dr. Pranav Kulkarni", employee_id="DEMO-FAC-602", designation="Professor", qualification="Ph.D.", school="SoBB", department="Bio-Science", appraisal_role="faculty", teaching_experience="14 Years"),
             # Non-Teaching Staff + Reporting Officer
             dict(email="ro.admin@demo.dypiu.ac.in", full_name="Mr. Suresh Patil", employee_id="DEMO-RO-001", designation="Reporting Officer", qualification="MBA", school="Administration", department="Administration", appraisal_role="reporting_officer", teaching_experience="12 Years", reports_to_registrar=True, registrar_email="registrar@demo.dypiu.ac.in"),
             dict(email="staff.it@demo.dypiu.ac.in", full_name="Mr. Aditya Shinde", employee_id="DEMO-NT-001", designation="System Administrator", qualification="B.E. IT", school="Administration", department="IT Support", appraisal_role="non_teaching_staff", teaching_experience="6 Years", reporting_officer_email="ro.admin@demo.dypiu.ac.in", registrar_email="registrar@demo.dypiu.ac.in"),
@@ -632,6 +640,7 @@ async def seed_all():
                 "SoEMR": "director.soemr@demo.dypiu.ac.in",
                 "SoD": "director.sod@demo.dypiu.ac.in",
                 "SoMCS": "director.somcs@demo.dypiu.ac.in",
+                "SoBB": "director.sobb@demo.dypiu.ac.in",
             }.get(school, "director.socsea@demo.dypiu.ac.in")
             dean_email = "dean.eng@demo.dypiu.ac.in" if school in ("SoCSEA", "SoEMR", "SoBB", "SoCE") else "dean.noneng@demo.dypiu.ac.in"
 
@@ -795,9 +804,10 @@ async def seed_all():
                     created_at=ts,
                 ))
 
-        # 7. Seed ALL 10 Faculty Members for BOTH Past Year (2025-2026) AND Current Year (2026-2027)
+        # 7. Seed ALL 11 Standard/Creative Faculty Members for BOTH Past Year (2025-2026) AND Current Year (2026-2027)
         faculty_plan = [
             # (email, current_year_2026_2027_status, seed_idx)
+            ("faculty.demo.edit@demo.dypiu.ac.in", "Draft", 0),
             ("faculty.socsea1@demo.dypiu.ac.in", "Pending Director Review", 1),
             ("faculty.socsea2@demo.dypiu.ac.in", "Draft", 2),
             ("faculty.socsea3@demo.dypiu.ac.in", "Pending Dean Review", 3),
@@ -819,6 +829,359 @@ async def seed_all():
         # Also give HOD & Director their own past-year finalized appraisals so they see history too
         await seed_faculty_appraisal("hod.mech@demo.dypiu.ac.in", PAST_YEAR, "Reviewed", seed_idx=11, days_ago=260)
         await seed_faculty_appraisal("director.socsea@demo.dypiu.ac.in", PAST_YEAR, "Reviewed", seed_idx=12, days_ago=255)
+
+        # 7b. Seed Dynamic Form Builder Custom Schema (`custom_sobb_2026` assigned to SoBB) + Live Draft & Submitted Data
+        dyn_family = "custom_sobb_2026"
+        dyn_label = "Bio-Engineering & Innovation Appraisal (2026-27)"
+        sec_teach = f"{dyn_family}_s_teaching"
+        sec_res = f"{dyn_family}_s_research"
+        sec_mat = f"{dyn_family}_s_matrix"
+        sec_reg = f"{dyn_family}_s_registrar"
+
+        dyn_sections = [
+            FormSectionDefinition(
+                code=sec_teach,
+                form_family=dyn_family,
+                family_label=dyn_label,
+                part="Part A",
+                section_key=sec_teach,
+                title="Bio-Engineering Teaching & Lab Delivery",
+                max_marks=60.0,
+                active=True,
+                order=0,
+                part_guideline="Enter all theory courses, wet-lab practicals, and interdisciplinary seminars delivered during the academic year. Attach verified attendance/course-file PDFs.",
+                registrar_part=False,
+                fields=[
+                    {
+                        "id": "f_sobb_teaching",
+                        "key": "f_sobb_teaching",
+                        "label": "Bio-Engineering Teaching & Lab Delivery",
+                        "type": "table",
+                        "layout": "columns",
+                        "autoSerial": True,
+                        "auto_serial": True,
+                        "requireCompleteRows": False,
+                        "maxMarks": 60,
+                        "max_marks": 60,
+                        "guideline": "Up to 20 marks per course/lab with >= 90% session delivery and verified lab manuals (capped at 60).",
+                        "order": 0,
+                        "active": True,
+                        "isCustom": True,
+                        "columns": [
+                            {"name": "Course / Lab Code", "key": "Course / Lab Code", "label": "Course / Lab Code", "type": "text", "placeholder": "e.g. BE301 - Molecular Bio-Engineering", "required": True, "order": 0, "active": True},
+                            {"name": "Delivery Mode", "key": "Delivery Mode", "label": "Delivery Mode", "type": "dropdown", "options": ["Theory + Wet Lab", "Bio-Simulation Studio", "Interdisciplinary Seminar"], "required": True, "order": 1, "active": True},
+                            {"name": "Sessions Conducted", "key": "Sessions Conducted", "label": "Sessions Conducted", "type": "integer", "placeholder": "e.g. 40", "required": True, "order": 2, "active": True},
+                            {"name": "Supporting Proof", "key": "Supporting Proof", "label": "Supporting Proof", "type": "file", "order": 3, "active": True},
+                            {"name": "Faculty Score", "key": "Faculty Score", "label": "Faculty Score", "placeholder": "Self Score", "type": "integer", "maxMarks": 60, "max_marks": 60, "fixedMax": False, "locked": True, "order": 4, "active": True},
+                        ],
+                    }
+                ],
+            ),
+            FormSectionDefinition(
+                code=sec_res,
+                form_family=dyn_family,
+                family_label=dyn_label,
+                part="Part B",
+                section_key=sec_res,
+                title="Bio-Science Research, Grants & Patents",
+                max_marks=60.0,
+                active=True,
+                order=1,
+                part_guideline="Document peer-reviewed journal publications, biotech patents, DBT/ICMR/DST grants, and clinical collaborations achieved during the year.",
+                registrar_part=False,
+                fields=[
+                    {
+                        "id": "f_sobb_research",
+                        "key": "f_sobb_research",
+                        "label": "Bio-Science Research, Grants & Patents",
+                        "type": "table",
+                        "layout": "columns",
+                        "autoSerial": True,
+                        "auto_serial": True,
+                        "requireCompleteRows": False,
+                        "maxMarks": 60,
+                        "max_marks": 60,
+                        "guideline": "SCIE Q1 Journal = 25 marks, Biotech Patent Published/Granted = 20 marks, Funded Grant = 20 marks (capped at 60).",
+                        "order": 0,
+                        "active": True,
+                        "isCustom": True,
+                        "columns": [
+                            {"name": "Output Title", "key": "Output Title", "label": "Output Title", "type": "textarea", "placeholder": "Title of paper, patent, or grant", "required": True, "order": 0, "active": True},
+                            {"name": "Category", "key": "Category", "label": "Category", "type": "dropdown", "options": ["SCIE / Q1 Journal", "Biotech Patent", "DBT / ICMR Grant", "Clinical / Industry MoU"], "required": True, "order": 1, "active": True},
+                            {"name": "Indexing / Funding Agency", "key": "Indexing / Funding Agency", "label": "Indexing / Funding Agency", "type": "text", "placeholder": "e.g. Nature Biotech / DBT India", "order": 2, "active": True},
+                            {"name": "Proof Document", "key": "Proof Document", "label": "Proof Document", "type": "file", "order": 3, "active": True},
+                            {"name": "Faculty Score", "key": "Faculty Score", "label": "Faculty Score", "placeholder": "Self Score", "type": "integer", "maxMarks": 60, "max_marks": 60, "fixedMax": False, "locked": True, "order": 4, "active": True},
+                        ],
+                    }
+                ],
+            ),
+            FormSectionDefinition(
+                code=sec_mat,
+                form_family=dyn_family,
+                family_label=dyn_label,
+                part="Part B",
+                section_key=sec_mat,
+                title="Lab Infrastructure & Mentorship Matrix",
+                max_marks=30.0,
+                active=True,
+                order=2,
+                part_guideline="Document peer-reviewed journal publications, biotech patents, DBT/ICMR/DST grants, and clinical collaborations achieved during the year.",
+                registrar_part=False,
+                fields=[
+                    {
+                        "id": "f_sobb_matrix",
+                        "key": "f_sobb_matrix",
+                        "label": "Lab Infrastructure & Mentorship Matrix",
+                        "type": "table",
+                        "layout": "matrix",
+                        "rowHeaderTitle": "Bio-Lab Indicator",
+                        "row_header_title": "Bio-Lab Indicator",
+                        "rowHeaders": [
+                            {"id": "row_wetlab", "label": "Wet-Lab Biosafety & SOP Audits"},
+                            {"id": "row_phd", "label": "Ph.D. / M.Tech Research Supervision"},
+                            {"id": "row_equip", "label": "High-Value Instrument Utilization"},
+                        ],
+                        "row_headers": [
+                            {"id": "row_wetlab", "label": "Wet-Lab Biosafety & SOP Audits"},
+                            {"id": "row_phd", "label": "Ph.D. / M.Tech Research Supervision"},
+                            {"id": "row_equip", "label": "High-Value Instrument Utilization"},
+                        ],
+                        "maxMarks": 30,
+                        "max_marks": 30,
+                        "guideline": "Rate each fixed Bio-Lab KPI (10 marks per indicator, total 30 marks).",
+                        "order": 0,
+                        "active": True,
+                        "isCustom": True,
+                        "columns": [
+                            {"name": "Count / Hours", "key": "Count / Hours", "label": "Count / Hours", "type": "integer", "placeholder": "0", "order": 0, "active": True},
+                            {"name": "Highlights", "key": "Highlights", "label": "Highlights", "type": "text", "placeholder": "Brief evidence summary", "order": 1, "active": True},
+                            {"name": "Faculty Score", "key": "Faculty Score", "label": "Faculty Score", "placeholder": "Self Score", "type": "integer", "maxMarks": 30, "max_marks": 30, "fixedMax": False, "locked": True, "order": 2, "active": True},
+                        ],
+                    }
+                ],
+            ),
+            FormSectionDefinition(
+                code=sec_reg,
+                form_family=dyn_family,
+                family_label=dyn_label,
+                part="Part C - Registrar",
+                section_key=sec_reg,
+                title="Institutional Compliance & Conduct (Registrar)",
+                max_marks=20.0,
+                active=True,
+                order=3,
+                part_guideline="Verified and released exclusively by the Registrar's Office before VC finalization.",
+                registrar_part=True,
+                fields=[
+                    {
+                        "id": "f_sobb_registrar",
+                        "key": "f_sobb_registrar",
+                        "label": "Institutional Compliance & Conduct",
+                        "type": "table",
+                        "layout": "columns",
+                        "autoSerial": True,
+                        "auto_serial": True,
+                        "maxMarks": 20,
+                        "max_marks": 20,
+                        "guideline": "Registrar evaluates biosafety regulatory compliance, attendance, and institutional conduct (Max 20).",
+                        "order": 0,
+                        "active": True,
+                        "isCustom": True,
+                        "columns": [
+                            {"name": "Compliance Area", "key": "Compliance Area", "label": "Compliance Area", "type": "text", "placeholder": "e.g. Attendance & Lab Biosafety Record", "order": 0, "active": True},
+                            {"name": "Status", "key": "Status", "label": "Status", "type": "dropdown", "options": ["Exemplary", "Compliant", "Needs Follow-up"], "order": 1, "active": True},
+                            {"name": "Remarks", "key": "Remarks", "label": "Remarks", "type": "textarea", "placeholder": "Registrar observations", "order": 2, "active": True},
+                            {"name": "Faculty Score", "key": "Faculty Score", "label": "Faculty Score", "placeholder": "Self Score", "type": "integer", "maxMarks": 20, "max_marks": 20, "fixedMax": False, "locked": True, "order": 3, "active": True},
+                        ],
+                    }
+                ],
+            ),
+        ]
+        db.add_all(dyn_sections)
+
+        # Seed BOTH Dynamic Form faculty users:
+        #   - 2025-2026: Finalized legacy Standard appraisal (demonstrates multi-year preservation!)
+        #   - 2026-2027: Rich Dynamic Form (`custom_sobb_2026`) — one Draft (editable live) & one Submitted!
+        for dyn_email, dyn_stage, dyn_idx in [
+            ("faculty.dynamic.edit@demo.dypiu.ac.in", "Draft", 13),
+            ("faculty.dynamic.sub@demo.dypiu.ac.in", "Pending Director Review", 14),
+        ]:
+            # Past year (2025-2026): finalized Standard Appraisal so switching years shows legacy data intact!
+            await seed_faculty_appraisal(dyn_email, PAST_YEAR, "Reviewed", seed_idx=dyn_idx, days_ago=250 + dyn_idx)
+
+            _, du = user_objs[dyn_email]
+            is_sub = (dyn_stage != "Draft")
+            ts_dyn = NOW - timedelta(days=2 if is_sub else 1)
+
+            teach_rows = [
+                {
+                    "Course / Lab Code": "BE301 - Molecular Bio-Engineering" if not is_sub else "BE401 - Synthetic Biology & Bioprocess",
+                    "Delivery Mode": "Theory + Wet Lab",
+                    "Sessions Conducted": "42",
+                    "Supporting Proof": "",
+                    "Faculty Score": "26",
+                },
+                {
+                    "Course / Lab Code": "BE314 - Computational Genomics Lab" if not is_sub else "BE412 - Tissue Engineering Studio",
+                    "Delivery Mode": "Bio-Simulation Studio",
+                    "Sessions Conducted": "38",
+                    "Supporting Proof": "",
+                    "Faculty Score": "24",
+                },
+            ]
+            res_rows = [
+                {
+                    "Output Title": (
+                        "CRISPR-Assisted Biosensor Pathways for Rapid Water-Quality Diagnostics"
+                        if not is_sub
+                        else "Biodegradable Hydrogel Scaffolds for Controlled Drug Delivery"
+                    ),
+                    "Category": "SCIE / Q1 Journal",
+                    "Indexing / Funding Agency": "Biosensors & Bioelectronics (SCIE / IF 10.7)",
+                    "Proof Document": "",
+                    "Faculty Score": "25",
+                },
+                {
+                    "Output Title": (
+                        "Microfluidic Lab-on-Chip Prototype for Point-of-Care Screening"
+                        if not is_sub
+                        else "DBT-Sponsored Multi-Center Bio-Waste Valorization Consortium"
+                    ),
+                    "Category": "Biotech Patent" if not is_sub else "DBT / ICMR Grant",
+                    "Indexing / Funding Agency": "Indian Patent Office (Published)" if not is_sub else "DBT India (INR 24.5 Lakhs)",
+                    "Proof Document": "",
+                    "Faculty Score": "20",
+                },
+            ]
+            mat_rows = [
+                {"__rowId": "row_wetlab", "Count / Hours": "6", "Highlights": "100% BSL-2 safety audit pass across both semesters", "Faculty Score": "9"},
+                {"__rowId": "row_phd", "Count / Hours": "3" if not is_sub else "5", "Highlights": "Guided Ph.D. & M.Tech thesis milestones with 2 joint publications", "Faculty Score": "9"},
+                {"__rowId": "row_equip", "Count / Hours": "140", "Highlights": "Managed HPLC & PCR scheduling for UG/PG research cohorts", "Faculty Score": "8"},
+            ]
+            reg_rows = [
+                {
+                    "Compliance Area": "Attendance, Leave Records & Biosafety Compliance",
+                    "Status": "Exemplary",
+                    "Remarks": "All institutional registers up to date (awaiting Registrar verification)." if not is_sub else "Submitted for Registrar Part C verification.",
+                    "Faculty Score": "18",
+                }
+            ]
+
+            dyn_docs = {
+                "f_sobb_teaching-Supporting Proof-0": [{"url": proof_urls["course"], "name": "Course_File_Verification.pdf", "type": "application/pdf"}],
+                "f_sobb_research-Proof Document-0": [{"url": proof_urls["journal"], "name": "Journal_Publication_Proof.pdf", "type": "application/pdf"}],
+                "f_sobb_research-Proof Document-1": [{"url": proof_urls["fdp"], "name": "FDP_Certificate.pdf", "type": "application/pdf"}],
+            }
+            dyn_form_payload = {
+                "form_family": dyn_family,
+                sec_teach: teach_rows,
+                sec_res: res_rows,
+                sec_mat: mat_rows,
+                sec_reg: reg_rows,
+                "summaryOtherInfo": (
+                    f"Prepared under the new {CURR_YEAR} Dynamic Form Builder schema ({dyn_label}). "
+                    + ("Currently in Draft / Editing phase for live demo." if not is_sub else "Submitted to SoBB Director for multi-tier review.")
+                ),
+                "declarationConfirmed": is_sub,
+                "attachmentsConfirmed": is_sub,
+            }
+            dyn_totals = {
+                "form_family": dyn_family,
+                "partTotals": [
+                    {"part": "Part A", "score": 50.0, "max": 60.0, "registrar_part": False},
+                    {"part": "Part B", "score": 71.0, "max": 90.0, "registrar_part": False},
+                    {"part": "Part C - Registrar", "score": 18.0, "max": 20.0, "registrar_part": True},
+                ],
+                "partATotal": 50.0,
+                "partBTotal": 71.0,
+                "partCTotal": 18.0,
+                "partDTotal": 18.0,
+                "grandTotal": 139.0,
+                "grandMax": 170.0,
+            }
+            dyn_snapshot_payload = {
+                "form": dyn_form_payload,
+                "docs": dyn_docs,
+                "totals": dyn_totals,
+                "academicYear": CURR_YEAR,
+                "submitterProfile": {
+                    "name": du["full_name"],
+                    "desig": du["designation"],
+                    "school": du["school"],
+                    "qual": du["qualification"],
+                    "experience": du["teaching_experience"],
+                    "ay": CURR_YEAR,
+                },
+                "meta": {"seeded": True, "demo": True, "dynamicForm": True, "form_family": dyn_family},
+            }
+            db.add(AppraisalSnapshot(
+                faculty_email=dyn_email,
+                academic_year=CURR_YEAR,
+                payload=dyn_snapshot_payload,
+                created_at=ts_dyn,
+                updated_at=ts_dyn,
+            ))
+
+            # Persist shredded CustomSectionRow entries for DB / SQLAdmin inspection
+            for s_code, s_title, s_rows in [
+                (sec_teach, "Bio-Engineering Teaching & Lab Delivery", teach_rows),
+                (sec_res, "Bio-Science Research, Grants & Patents", res_rows),
+                (sec_mat, "Lab Infrastructure & Mentorship Matrix", mat_rows),
+                (sec_reg, "Institutional Compliance & Conduct (Registrar)", reg_rows),
+            ]:
+                for r_idx, r_data in enumerate(s_rows, start=1):
+                    db.add(CustomSectionRow(
+                        faculty_email=dyn_email,
+                        academic_year=CURR_YEAR,
+                        form_family=dyn_family,
+                        section_code=s_code,
+                        section_title=s_title,
+                        row_no=r_idx,
+                        custom_fields=r_data,
+                        score=Decimal(str(r_data.get("Faculty Score", 0))),
+                    ))
+
+            db.add_all([
+                AppraisalDocument(
+                    faculty_email=dyn_email, academic_year=CURR_YEAR, form_family=dyn_family,
+                    section=sec_teach, section_title="Bio-Engineering Teaching & Lab Delivery", max_marks=60,
+                    row_no=1, doc_key="f_sobb_teaching-Supporting Proof-0", file_name="Course_File_Verification.pdf",
+                    file_type="application/pdf", file_url=proof_urls["course"],
+                    storage_path="demo_proofs/Course_File_Verification.pdf", uploaded_at=ts_dyn,
+                ),
+                AppraisalDocument(
+                    faculty_email=dyn_email, academic_year=CURR_YEAR, form_family=dyn_family,
+                    section=sec_res, section_title="Bio-Science Research, Grants & Patents", max_marks=60,
+                    row_no=1, doc_key="f_sobb_research-Proof Document-0", file_name="Journal_Publication_Proof.pdf",
+                    file_type="application/pdf", file_url=proof_urls["journal"],
+                    storage_path="demo_proofs/Journal_Publication_Proof.pdf", uploaded_at=ts_dyn,
+                ),
+            ])
+
+            if is_sub:
+                db.add(Declaration(
+                    faculty_email=dyn_email,
+                    academic_year=CURR_YEAR,
+                    part_a_total=Decimal("50.0"),
+                    part_b_total=Decimal("71.0"),
+                    part_c_total=Decimal("18.0"),
+                    part_d_total=Decimal("0.0"),
+                    grand_total=Decimal("139.0"),
+                    status=dyn_stage,
+                    submission_attempt=1,
+                    submitted_at=ts_dyn,
+                    part_d_status="pending",
+                    created_at=ts_dyn,
+                    updated_at=ts_dyn,
+                ))
+                db.add(ActivityLog(
+                    type="submission",
+                    title=f"{du['full_name']} — {dyn_stage} ({CURR_YEAR} Dynamic Form)",
+                    detail=f"Submitted custom Dynamic Form '{dyn_label}' ({dyn_family}) for {du['school']}.",
+                    meta={"email": dyn_email, "school": du["school"], "status": dyn_stage, "year": CURR_YEAR, "form_family": dyn_family},
+                    academic_year=CURR_YEAR,
+                    created_at=ts_dyn,
+                ))
 
         # 8. Seed Non-Teaching Staff Appraisals for BOTH 2025-2026 (Reviewed) and 2026-2027 (Pending RO & Pending Registrar)
         nt_plan = [
@@ -933,8 +1296,9 @@ async def seed_all():
 
     print("=" * 68)
     print(f"SUCCESS: Seeded localhost demo DB -> {DB_PATH}")
-    print(f"  - Schools:        10 (SoCSEA, SoEMR, SoD, SoMCS, CISR, etc.)")
+    print(f"  - Schools:        10 (SoCSEA, SoBB [Dynamic Form], SoEMR, SoD, SoMCS, CISR, etc.)")
     print(f"  - Academic Years: {PAST_YEAR} (Closed/Finalized) & {CURR_YEAR} (Open/Live)")
+    print(f"  - Dynamic Form:   custom_sobb_2026 (4 custom sections: Table, Matrix, Registrar Part)")
     print(f"  - Demo Accounts:  {len(users_spec)} (Password for all: {DEMO_PASSWORD})")
     print(f"  - Proof PDFs:     {UPLOADS_DIR / 'demo_proofs'}")
     print("=" * 68)

@@ -39,6 +39,7 @@ from src.models.part_b import (
     ProductDeveloped, SelfDevelopment, IndustrialTraining
 )
 from src.setup.local_auth import get_password_hash
+from src.setup.activity_logger import log_activity, log_admin_action, infer_category
 from src.schema.core import SchoolCreate, SchoolUpdate
 from src.setup.form_registry import get_form_registry, validate_and_resolve_form_config, resolve_school_form_fields
 from pydantic import BaseModel, EmailStr
@@ -49,6 +50,7 @@ from datetime import datetime, timezone, timedelta
 from collections import defaultdict
 import csv
 import io
+import json
 import os
 import re
 import logging
@@ -183,6 +185,100 @@ async def get_stats(
         )
         non_teaching_pipeline = {row[0]: row[1] for row in nt_pipe_res.all()}
 
+    # Form-family breakdown (Standard, Creative, and Dynamic Custom Forms)
+    by_form_family: list[dict] = []
+    try:
+        schools_all = (await db.execute(select(School).where(School.active == True))).scalars().all()
+        fsd_labels = {}
+        for fam_row, lbl_row in (await db.execute(
+            select(FormSectionDefinition.form_family, func.max(FormSectionDefinition.family_label))
+            .where(FormSectionDefinition.active == True)
+            .group_by(FormSectionDefinition.form_family)
+        )).all():
+            if fam_row:
+                fsd_labels[fam_row] = lbl_row
+
+        fam_buckets: dict[str, dict] = {}
+        school_to_fam: dict[str, str] = {}
+        for s in schools_all:
+            fam = (s.default_form or "standard").strip()
+            school_to_fam[s.code] = fam
+            if fam not in fam_buckets:
+                is_custom = fam not in ("standard", "creative")
+                fam_buckets[fam] = {
+                    "form_family": fam,
+                    "label": fsd_labels.get(fam) or s.form_label or ("Standard Appraisal" if fam == "standard" else ("Creative Appraisal" if fam == "creative" else fam)),
+                    "is_custom": is_custom,
+                    "schools": [],
+                    "registered_count": 0,
+                    "submitted_count": 0,
+                    "avg_grand_total": 0.0,
+                    "_score_sum": 0.0,
+                    "_score_n": 0,
+                }
+            fam_buckets[fam]["schools"].append(s.code)
+            fam_buckets[fam]["registered_count"] += int(by_school_registered.get(s.code, 0))
+
+        # Include custom families that exist in FormSectionDefinition even if not yet assigned to a school
+        for fam, lbl in fsd_labels.items():
+            if fam not in fam_buckets and fam not in ("standard", "creative", "media", "design", "all_teaching"):
+                fam_buckets[fam] = {
+                    "form_family": fam,
+                    "label": lbl or fam,
+                    "is_custom": True,
+                    "schools": [],
+                    "registered_count": 0,
+                    "submitted_count": 0,
+                    "avg_grand_total": 0.0,
+                    "_score_sum": 0.0,
+                    "_score_n": 0,
+                }
+
+        if academic_year:
+            decl_rows = (await db.execute(
+                select(FacultyProfile.school, Declaration.grand_total, AppraisalSnapshot.payload)
+                .join(Declaration, FacultyProfile.email == Declaration.faculty_email)
+                .outerjoin(
+                    AppraisalSnapshot,
+                    (AppraisalSnapshot.faculty_email == Declaration.faculty_email)
+                    & (AppraisalSnapshot.academic_year == Declaration.academic_year),
+                )
+                .where(Declaration.academic_year == academic_year)
+            )).all()
+            for sch_code, gt, snap_payload in decl_rows:
+                snap_fam = None
+                if isinstance(snap_payload, dict):
+                    snap_fam = snap_payload.get("form_family") or (
+                        snap_payload.get("form", {}).get("form_family") if isinstance(snap_payload.get("form"), dict) else None
+                    )
+                fam = str(snap_fam or (school_to_fam.get(sch_code, "standard") if academic_year != "2025-2026" else ("creative" if school_to_fam.get(sch_code) == "creative" else "standard"))).strip()
+                if fam not in fam_buckets:
+                    fam_buckets[fam] = {
+                        "form_family": fam,
+                        "label": fsd_labels.get(fam) or fam,
+                        "is_custom": fam not in ("standard", "creative"),
+                        "schools": [sch_code] if sch_code else [],
+                        "registered_count": 0,
+                        "submitted_count": 0,
+                        "avg_grand_total": 0.0,
+                        "_score_sum": 0.0,
+                        "_score_n": 0,
+                    }
+                b = fam_buckets[fam]
+                b["submitted_count"] += 1
+                if gt is not None:
+                    b["_score_sum"] += float(gt)
+                    b["_score_n"] += 1
+
+        for b in fam_buckets.values():
+            n = b.pop("_score_n")
+            s_sum = b.pop("_score_sum")
+            b["avg_grand_total"] = round(s_sum / n, 1) if n > 0 else 0.0
+            by_form_family.append(b)
+        by_form_family.sort(key=lambda x: (0 if x["is_custom"] else 1, -x["submitted_count"], x["label"]))
+    except Exception as exc:
+        logger.warning(f"Failed computing by_form_family stats: {exc}")
+
     return {
         "academic_year": academic_year,
         "available_years": available_years,
@@ -193,6 +289,7 @@ async def get_stats(
         "by_school_submitted": by_school_submitted,
         "by_department_submitted": by_department_submitted,
         "non_teaching_pipeline": non_teaching_pipeline,
+        "by_form_family": by_form_family,
     }
 
 
@@ -244,6 +341,19 @@ async def update_config(current_user: CurrentUser, data: dict):
         set_key(str(env_path), key, str_val)
         os.environ[key] = str_val  # apply in-process immediately
         updated_keys.append(key)
+
+    if updated_keys:
+        safe_changes = {
+            k: ("********" if k in SECRET_ENV_KEYS else str(data.get(k, "")))
+            for k in updated_keys
+        }
+        await log_admin_action(
+            type="config_updated",
+            title="System Settings Updated",
+            detail=f"{current_user.email} updated configuration keys: {', '.join(updated_keys)}",
+            actor_email=current_user.email,
+            meta={"updated_keys": ", ".join(updated_keys), "changes": safe_changes},
+        )
 
     return {
         "message": "Config updated. Changes to email/URL settings take effect immediately. Storage and auth settings require a server restart.",
@@ -494,6 +604,15 @@ async def create_user(
             db.add(new_asg)
         await db.commit()
 
+    await log_admin_action(
+        type="user_created",
+        title="User Created",
+        detail=f"Created {user.appraisal_role} account for {user.full_name} ({user.email}) by {current_user.email}",
+        actor_email=current_user.email,
+        target_email=user.email,
+        meta={"email": user.email, "role": user.appraisal_role, "school": user.school or ""},
+    )
+
     return {"message": "User created", "email": user.email, "role": user.appraisal_role}
 
 
@@ -627,16 +746,45 @@ async def update_user(
             user.email = new_email
         updates.pop("email")
 
+    changed_fields = list(updates.keys())
+    was_active = user.is_active
+    password_changed = False
     if "password" in updates:
         pwd = updates.pop("password")
         if pwd:
             user.password_hash = get_password_hash(pwd)
             user.is_verified = True  # Auto-verify account when password is reset by admin
+            password_changed = True
     for field, value in updates.items():
         setattr(user, field, value)
 
     await db.commit()
     await db.refresh(user)
+
+    # Determine the most descriptive admin action type
+    if "is_active" in changed_fields and user.is_active != was_active and len(changed_fields) == 1:
+        action_type = "user_activated" if user.is_active else "user_deactivated"
+        action_title = "User Activated" if user.is_active else "User Deactivated"
+        action_detail = f"{user.full_name} ({user.email}) {'activated' if user.is_active else 'deactivated'} by {current_user.email}"
+    elif password_changed and len(changed_fields) == 1:
+        action_type = "user_updated"
+        action_title = "Admin Password Reset"
+        action_detail = f"Password reset for {user.full_name} ({user.email}) by {current_user.email}"
+    else:
+        action_type = "user_updated"
+        action_title = "User Updated"
+        summary_fields = ", ".join(f for f in changed_fields if f != "password") + (", password" if password_changed else "")
+        summary_fields = summary_fields.strip(", ") or "profile"
+        action_detail = f"Updated {user.full_name} ({user.email}) [{summary_fields}] by {current_user.email}"
+
+    await log_admin_action(
+        type=action_type,
+        title=action_title,
+        detail=action_detail,
+        actor_email=current_user.email,
+        target_email=user.email,
+        meta={"email": user.email, "role": user.appraisal_role, "school": user.school or ""},
+    )
     return {"message": "User updated", "email": user.email, "role": user.appraisal_role}
 
 
@@ -667,7 +815,33 @@ async def delete_user(
                 detail="Developer accounts cannot be deleted via the API. Please use the PSQL terminal."
             )
 
+    # Capture a compact audit summary BEFORE deleting appraisal tables so
+    # historical records remain permanently traceable in activity_logs (which is NEVER deleted).
+    deleted_user_name = user.full_name or email
+    deleted_user_role = user.appraisal_role or ""
+    deleted_user_school = user.school or ""
+    deleted_user_dept = user.department or ""
+    deleted_user_emp_id = user.employee_id or ""
+
+    preserved_years = []
+    try:
+        decl_rows = (await db.execute(
+            select(Declaration.academic_year, Declaration.status, Declaration.grand_total)
+            .where(Declaration.faculty_email == email)
+        )).all()
+        for yr, st, gt in decl_rows:
+            preserved_years.append(f"{yr}: {st} (Total {float(gt or 0):.1f})")
+        nt_rows = (await db.execute(
+            select(NonTeachingAppraisal.academic_year, NonTeachingAppraisal.status, NonTeachingAppraisal.self_total)
+            .where(NonTeachingAppraisal.staff_email == email)
+        )).all()
+        for yr, st, stot in nt_rows:
+            preserved_years.append(f"{yr} [NT]: {st} (Self {float(stot or 0):.1f})")
+    except Exception:
+        preserved_years = []
+
     # Delete all appraisal data linked to this user before removing the profile.
+    # NOTE: activity_logs is intentionally NEVER deleted so full audit history is preserved.
     try:
         # Teaching tables keyed by faculty_email
         for table in [
@@ -701,6 +875,7 @@ async def delete_user(
             "appraisal_documents",
             "appraisal_reviews",
             "appraisal_snapshots",
+            "custom_section_rows",
         ]:
             await db.execute(
                 text(f"DELETE FROM {table} WHERE faculty_email = :email"),
@@ -775,15 +950,6 @@ async def delete_user(
             {"admin_id": admin_uid, "uid": user_uid},
         )
 
-        # Log deletion event
-        from src.setup.activity_logger import log_activity
-        await log_activity(
-            type="user_deleted",
-            title="User Deleted",
-            detail=f"User {user.full_name} ({email}) deleted by {current_user.email}",
-            meta={"email": email, "role": user.appraisal_role}
-        )
-
         await db.delete(user)
         await db.commit()
     except Exception as e:
@@ -793,6 +959,26 @@ async def delete_user(
             status_code=500,
             detail=f"Failed to delete user {email}: {str(e)}"
         )
+
+    # Log deletion AFTER commit succeeds so rolled-back deletes never emit phantom logs,
+    # and include preserved profile & appraisal summary for permanent auditability.
+    summary_suffix = f" | Prior appraisals: {'; '.join(preserved_years)}" if preserved_years else ""
+    await log_admin_action(
+        type="user_deleted",
+        title="User Deleted",
+        detail=f"User {deleted_user_name} ({email}) [{deleted_user_role}, {deleted_user_school or 'N/A'}] deleted by {current_user.email}{summary_suffix}",
+        actor_email=current_user.email,
+        target_email=email,
+        meta={
+            "email": email,
+            "full_name": deleted_user_name,
+            "employee_id": deleted_user_emp_id,
+            "role": deleted_user_role,
+            "school": deleted_user_school,
+            "department": deleted_user_dept,
+            "preserved_appraisals": preserved_years,
+        },
+    )
 
     return {"message": f"User {email} deleted"}
 
@@ -815,15 +1001,6 @@ async def reset_user_progress(
         raise HTTPException(status_code=404, detail="User not found")
 
     try:
-        # Log the reset request
-        from src.setup.activity_logger import log_activity
-        await log_activity(
-            type="user_updated",
-            title="User Progress Reset",
-            detail=f"Progress reset for user {user.full_name} ({email}) for academic year {academic_year}",
-            meta={"email": email, "academic_year": academic_year}
-        )
-
         # 1. Reset Teaching appraisal progress
         # Delete declaration
         await db.execute(
@@ -901,6 +1078,16 @@ async def reset_user_progress(
             status_code=500,
             detail=f"Failed to reset progress: {str(e)}"
         )
+
+    await log_admin_action(
+        type="user_progress_reset",
+        title="User Progress Reset",
+        detail=f"Progress reset for {user.full_name} ({email}) in AY {academic_year} by {current_user.email}",
+        actor_email=current_user.email,
+        target_email=email,
+        academic_year=academic_year,
+        meta={"email": email, "academic_year": academic_year, "school": user.school or ""},
+    )
 
     return {"message": f"Successfully reset appraisal progress for {email} in academic year {academic_year}."}
 
@@ -1504,6 +1691,207 @@ async def list_submissions(
     ]
 
 
+def _extract_target_email(meta: Any) -> Optional[str]:
+    if not isinstance(meta, dict):
+        return None
+    for key in ("target_email", "faculty_email", "staff_email", "email"):
+        val = meta.get(key)
+        if isinstance(val, str) and "@" in val:
+            return val.strip().lower()
+    return None
+
+
+def _extract_actor_email(meta: Any) -> Optional[str]:
+    if not isinstance(meta, dict):
+        return None
+    for key in ("actor_email", "performed_by", "reviewer", "email"):
+        val = meta.get(key)
+        if isinstance(val, str) and "@" in val:
+            return val.strip().lower()
+    return None
+
+
+def _serialize_activity_log(log: ActivityLog, active_emails: set[str]) -> dict:
+    meta = log.meta if isinstance(log.meta, dict) else {}
+    category = infer_category(log.type, meta)
+    actor_email = _extract_actor_email(meta)
+    target_email = _extract_target_email(meta)
+    # Only flag target_deleted when an email was recorded and is no longer present in faculty_profiles
+    # (skip unregistered forgot-password / failed-login probes for non-existent accounts)
+    is_probe = log.type in ("login_failed", "forgot_password", "unauthorized") and "Unregistered" in (log.title or "")
+    target_deleted = bool(
+        target_email
+        and not is_probe
+        and target_email not in active_emails
+    )
+    return {
+        "id": str(log.id),
+        "type": log.type,
+        "category": category,
+        "title": log.title,
+        "detail": log.detail,
+        "meta": meta,
+        "academic_year": log.academic_year,
+        "actor_email": actor_email,
+        "target_email": target_email,
+        "target_deleted": target_deleted,
+        "at": log.created_at.isoformat() if log.created_at else None,
+    }
+
+
+@router.get("/activity-logs")
+async def list_unified_activity_logs(
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    category: Optional[str] = Query("all"),
+    type: Optional[str] = Query(None),
+    academic_year: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    include_deleted_only: bool = Query(False),
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+):
+    """
+    Unified server-side audit & activity log endpoint covering Security Events,
+    Faculty/Reviewer Activity, and Admin Actions across all sessions and devices.
+    Never excludes logs belonging to deleted users — marks them with `target_deleted=True`.
+    """
+    _check_admin(current_user)
+
+    query = select(ActivityLog).order_by(ActivityLog.created_at.desc())
+
+    # Filter by academic_year ONLY when explicitly specified and not 'all'
+    if academic_year and academic_year.strip().lower() != "all":
+        query = query.where(ActivityLog.academic_year == academic_year.strip())
+
+    if date_from:
+        try:
+            dt_from = datetime.fromisoformat(date_from.replace("Z", "+00:00"))
+            query = query.where(ActivityLog.created_at >= dt_from)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            dt_to = datetime.fromisoformat(date_to.replace("Z", "+00:00"))
+            query = query.where(ActivityLog.created_at <= dt_to)
+        except ValueError:
+            pass
+
+    # Cap raw scan to recent 5000 rows for predictable latency across PG & SQLite
+    rows = (await db.execute(query.limit(5000))).scalars().all()
+
+    # Fetch active emails once (no INNER JOIN on activity_logs -> deleted users' logs are ALWAYS preserved!)
+    email_rows = (await db.execute(select(FacultyProfile.email))).all()
+    active_emails = {r[0].strip().lower() for r in email_rows if r[0]}
+
+    cat_filter = (category or "all").strip().lower()
+    type_filter = (type or "").strip().lower()
+    q_search = (search or "").strip().lower()
+
+    counts_by_category = {"security": 0, "faculty": 0, "admin": 0}
+    counts_by_type: dict[str, int] = {}
+    matched: list[dict] = []
+
+    for log in rows:
+        item = _serialize_activity_log(log, active_emails)
+        item_cat = item["category"]
+        if item_cat in counts_by_category:
+            counts_by_category[item_cat] += 1
+
+        if cat_filter != "all" and item_cat != cat_filter:
+            continue
+
+        # Count types within the selected category before type/search narrowing
+        counts_by_type[item["type"]] = counts_by_type.get(item["type"], 0) + 1
+
+        if type_filter and type_filter != "all" and item["type"].lower() != type_filter:
+            continue
+
+        if include_deleted_only and not item["target_deleted"]:
+            continue
+
+        if q_search:
+            haystack_parts = [
+                item["title"] or "",
+                item["detail"] or "",
+                item["type"] or "",
+                item["actor_email"] or "",
+                item["target_email"] or "",
+                item["academic_year"] or "",
+                json.dumps(item["meta"], default=str),
+            ]
+            if q_search not in " ".join(haystack_parts).lower():
+                continue
+
+        matched.append(item)
+
+    total = len(matched)
+    page_items = matched[offset : offset + limit]
+    return {
+        "items": page_items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "counts_by_category": counts_by_category,
+        "counts_by_type": counts_by_type,
+    }
+
+
+@router.get("/activity-logs/export")
+async def export_activity_logs_csv(
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    category: Optional[str] = Query("all"),
+    type: Optional[str] = Query(None),
+    academic_year: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    include_deleted_only: bool = Query(False),
+):
+    """Export filtered audit logs to CSV for IQAC / security compliance."""
+    data = await list_unified_activity_logs(
+        current_user=current_user,
+        db=db,
+        category=category,
+        type=type,
+        academic_year=academic_year,
+        search=search,
+        date_from=None,
+        date_to=None,
+        include_deleted_only=include_deleted_only,
+        limit=1000,
+        offset=0,
+    )
+    rows = [
+        {
+            "timestamp": item["at"] or "",
+            "category": item["category"],
+            "type": item["type"],
+            "title": item["title"],
+            "detail": item["detail"],
+            "actor_email": item["actor_email"] or "",
+            "target_email": item["target_email"] or "",
+            "user_status": "Deleted" if item["target_deleted"] else "Active",
+            "academic_year": item["academic_year"] or "",
+            "ip": (item["meta"] or {}).get("ip", ""),
+        }
+        for item in data["items"]
+    ]
+    await log_admin_action(
+        type="report_exported",
+        title="Audit Logs Exported",
+        detail=f"{current_user.email} exported {len(rows)} audit log entries (category={category})",
+        actor_email=current_user.email,
+        meta={"category": category or "all", "rows": len(rows)},
+    )
+    return _csv_response(
+        rows,
+        ["timestamp", "category", "type", "title", "detail", "actor_email", "target_email", "user_status", "academic_year", "ip"],
+        f"pbas_audit_logs_{category or 'all'}.csv",
+    )
+
+
 @router.get("/faculty-activity-logs")
 async def list_faculty_activity_logs(
     current_user: CurrentUser,
@@ -1512,29 +1900,21 @@ async def list_faculty_activity_logs(
 ):
     _check_admin(current_user)
 
-    academic_year, _ = await _resolve_academic_year(db, academic_year)
-    if not academic_year:
-        return []
+    query = select(ActivityLog).order_by(ActivityLog.created_at.desc())
+    if academic_year and academic_year.strip().lower() != "all":
+        query = query.where(ActivityLog.academic_year == academic_year.strip())
+    elif not academic_year:
+        resolved_year, _ = await _resolve_academic_year(db, None)
+        if resolved_year:
+            query = query.where(ActivityLog.academic_year == resolved_year)
 
-    result = await db.execute(
-        select(ActivityLog)
-        .where(ActivityLog.academic_year == academic_year)
-        .order_by(ActivityLog.created_at.desc())
-        .limit(1000)
-    )
+    result = await db.execute(query.limit(1000))
     logs = result.scalars().all()
 
-    return [
-        {
-            "id": str(log.id),
-            "type": log.type,
-            "title": log.title,
-            "detail": log.detail,
-            "meta": log.meta,
-            "at": log.created_at.isoformat() if log.created_at else None
-        }
-        for log in logs
-    ]
+    email_rows = (await db.execute(select(FacultyProfile.email))).all()
+    active_emails = {r[0].strip().lower() for r in email_rows if r[0]}
+
+    return [_serialize_activity_log(log, active_emails) for log in logs]
 
 
 # ---------------------------------------------------------------------------
@@ -1594,6 +1974,14 @@ async def create_appraisal_config(
     db.add(config)
     await db.commit()
     await db.refresh(config)
+    await log_admin_action(
+        type="cycle_created",
+        title="Appraisal Cycle Created",
+        detail=f"Academic year {config.academic_year} created (open={config.is_open}) by {current_user.email}",
+        actor_email=current_user.email,
+        academic_year=config.academic_year,
+        meta={"academic_year": config.academic_year, "is_open": config.is_open},
+    )
     return {"message": "Appraisal config created", "academic_year": config.academic_year, "is_open": config.is_open}
 
 
@@ -1617,6 +2005,14 @@ async def update_appraisal_config(
 
     await db.commit()
     await db.refresh(config)
+    await log_admin_action(
+        type="cycle_updated",
+        title="Appraisal Window Updated",
+        detail=f"Academic year {config.academic_year} window updated (open={config.is_open}) by {current_user.email}",
+        actor_email=current_user.email,
+        academic_year=config.academic_year,
+        meta={"academic_year": config.academic_year, "is_open": config.is_open},
+    )
     return {"message": "Config updated", "academic_year": config.academic_year, "is_open": config.is_open}
 
 
@@ -1672,7 +2068,7 @@ async def delete_appraisal_config(
         "non_teaching_appraisals",
         "nt_workflow_instances",
         "role_assignments",
-        "activity_logs"
+        # NOTE: activity_logs is intentionally preserved when a cycle is deleted!
     ]
     for table in tables:
         await db.execute(
@@ -1682,6 +2078,14 @@ async def delete_appraisal_config(
 
     await db.delete(config)
     await db.commit()
+    await log_admin_action(
+        type="cycle_deleted",
+        title="Appraisal Cycle Deleted",
+        detail=f"Academic year {academic_year} config & cycle data deleted by {current_user.email} (audit logs preserved)",
+        actor_email=current_user.email,
+        academic_year=academic_year,
+        meta={"academic_year": academic_year},
+    )
     return {"message": f"Config and all appraisal data for '{academic_year}' deleted successfully"}
 
 
@@ -1720,17 +2124,37 @@ async def export_submissions(
         raise HTTPException(status_code=404, detail="No submission data found")
 
     query = (
-        select(FacultyProfile, Declaration)
+        select(FacultyProfile, Declaration, AppraisalSnapshot.payload)
         .join(Declaration, FacultyProfile.email == Declaration.faculty_email)
+        .outerjoin(
+            AppraisalSnapshot,
+            (AppraisalSnapshot.faculty_email == Declaration.faculty_email)
+            & (AppraisalSnapshot.academic_year == Declaration.academic_year),
+        )
         .where(Declaration.academic_year == academic_year)
         .order_by(FacultyProfile.school, FacultyProfile.full_name)
     )
     if school:
         query = query.where(FacultyProfile.school == school)
 
+    sch_map = {s.code: s for s in (await db.execute(select(School))).scalars().all() if s.code}
     result = await db.execute(query)
-    rows = [
-        {
+    rows = []
+    for u, d, snap_payload in result.all():
+        snap_form = snap_payload.get("form") if isinstance(snap_payload, dict) and isinstance(snap_payload.get("form"), dict) else {}
+        snap_totals = snap_payload.get("totals") if isinstance(snap_payload, dict) and isinstance(snap_payload.get("totals"), dict) else {}
+        form_fam = (
+            (snap_payload.get("form_family") if isinstance(snap_payload, dict) else None)
+            or snap_form.get("form_family")
+            or snap_totals.get("form_family")
+            or (sch_map[u.school].default_form if (u.school in sch_map and academic_year != "2025-2026") else "standard")
+        )
+        part_totals = snap_totals.get("partTotals") if isinstance(snap_totals.get("partTotals"), list) else []
+        part_breakdown = " | ".join(
+            f"{p.get('part')}: {p.get('score', 0)}/{p.get('max', 0)}"
+            for p in part_totals if isinstance(p, dict)
+        )
+        rows.append({
             "faculty_email": u.email,
             "full_name": u.full_name,
             "school": u.school or "",
@@ -1738,22 +2162,24 @@ async def export_submissions(
             "appraisal_role": u.appraisal_role,
             "designation": u.designation or "",
             "academic_year": d.academic_year,
+            "form_family": form_fam,
             "status": d.status,
             "submitted_at": d.submitted_at.isoformat() if d.submitted_at else "",
-            "part_a_total": float(d.part_a_total),
-            "part_b_total": float(d.part_b_total),
-            "grand_total": float(d.grand_total),
-        }
-        for u, d in result.all()
-    ]
+            "part_a_total": float(d.part_a_total or 0),
+            "part_b_total": float(d.part_b_total or 0),
+            "part_c_total": float(d.part_c_total or 0),
+            "part_d_total": float(d.part_d_total or 0),
+            "grand_total": float(d.grand_total or 0),
+            "part_breakdown": part_breakdown,
+        })
 
     if not rows:
         raise HTTPException(status_code=404, detail=f"No submissions found for {academic_year}")
 
     filename = f"submissions-{academic_year}.csv"
     fields = ["faculty_email", "full_name", "school", "department", "appraisal_role",
-              "designation", "academic_year", "status", "submitted_at",
-              "part_a_total", "part_b_total", "grand_total"]
+              "designation", "academic_year", "form_family", "status", "submitted_at",
+              "part_a_total", "part_b_total", "part_c_total", "part_d_total", "grand_total", "part_breakdown"]
     return _csv_response(rows, fields, filename)
 
 
@@ -2783,6 +3209,15 @@ async def switch_transition(
             from_conf.is_open = False
             to_conf.is_open = True
             await db.commit()
+
+            await log_admin_action(
+                type="cycle_transitioned",
+                title="Appraisal Cycle Shifted",
+                detail=f"System active academic year shifted from {req.from_year} to {req.to_year} by {current_user.email}",
+                actor_email=current_user.email,
+                academic_year=req.to_year,
+                meta={"from_year": req.from_year, "to_year": req.to_year},
+            )
             
             yield f"data: {json.dumps({'step': f'System successfully transitioned to academic year {req.to_year}!', 'progress': 100})}\n\n"
             
@@ -2920,6 +3355,15 @@ async def revert_transition(
             from_conf.is_open = True
             to_conf.is_open = False
             await db.commit()
+
+            await log_admin_action(
+                type="cycle_reverted",
+                title="Appraisal Cycle Reverted",
+                detail=f"System active academic year reverted from {req.to_year} back to {req.from_year} by {current_user.email}",
+                actor_email=current_user.email,
+                academic_year=req.from_year,
+                meta={"from_year": req.from_year, "to_year": req.to_year},
+            )
             
             yield f"data: {json.dumps({'step': f'System successfully reverted to academic year {req.from_year}!', 'progress': 100})}\n\n"
             
@@ -3163,6 +3607,13 @@ async def create_school(
     db.add(school)
     await db.commit()
     await db.refresh(school)
+    await log_admin_action(
+        type="school_created",
+        title="School Created",
+        detail=f"School '{school.code}' ({school.full_name}) created by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"school": school.code, "track": school.track, "form": school.default_form},
+    )
     return _school_dict(school)
 
 
@@ -3244,6 +3695,13 @@ async def update_school(
     school.updated_at = datetime.now(timezone.utc)
     await db.commit()
     await db.refresh(school)
+    await log_admin_action(
+        type="school_updated",
+        title="School Updated",
+        detail=f"School '{school.code}' updated (form={school.default_form}, active={school.active}) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"school": school.code, "form": school.default_form, "active": school.active},
+    )
     return _school_dict(school)
 
 
@@ -3556,11 +4014,14 @@ async def _execute_school_force_delete(
         title=f"Force Deleted School '{school.code}'",
         detail=f"School '{school.code}' and all associated records force deleted by {current_user.email}",
         meta={
+            "category": "admin",
             "action": "school_force_delete",
+            "actor_email": current_user.email,
             "performed_by": current_user.email,
             "performed_by_id": str(current_user.id) if hasattr(current_user, "id") else None,
             "school_code": school.code,
             "deleted_users_count": len(delete_user_ids),
+            "deleted_user_emails": list(delete_user_emails)[:50],
             "deleted_role_assignments_count": impact["role_assignments"],
             "deleted_departments_count": impact["departments"],
             "deleted_appraisal_records_count": impact["appraisals"],
@@ -3695,9 +4156,18 @@ async def delete_school(
             },
         )
 
+    deleted_code = school.code
+    deleted_name = school.full_name
     await db.delete(school)
     await db.commit()
-    return {"message": f"School '{school.code}' deleted successfully", "code": school.code}
+    await log_admin_action(
+        type="school_deleted",
+        title="School Deleted",
+        detail=f"School '{deleted_code}' ({deleted_name}) deleted by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"school": deleted_code},
+    )
+    return {"message": f"School '{deleted_code}' deleted successfully", "code": deleted_code}
 
 
 # ---------------------------------------------------------------------------
@@ -3821,6 +4291,13 @@ async def create_admin_form_section(
     await db.commit()
     await db.refresh(new_section)
     invalidate_form_schema_cache(new_section.form_family)
+    await log_admin_action(
+        type="form_section_created",
+        title="Form Section Created",
+        detail=f"Created section '{new_section.title}' ({new_section.code}) in form '{new_section.form_family}' by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"form_family": new_section.form_family, "section_code": new_section.code, "part": new_section.part},
+    )
 
     return FormSectionResponse(
         code=new_section.code,
@@ -3910,6 +4387,13 @@ async def update_admin_form_section_metadata(
     await db.commit()
     await db.refresh(section)
     invalidate_form_schema_cache(section.form_family)
+    await log_admin_action(
+        type="form_section_updated",
+        title="Form Section Updated",
+        detail=f"Updated metadata for section '{section.title}' ({section.code}) in form '{section.form_family}' by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"form_family": section.form_family, "section_code": section.code, "part": section.part},
+    )
 
     norm_fields = [normalize_field_schema(f, strict=False) for f in (section.fields or [])]
     return FormSectionResponse(
@@ -3985,6 +4469,13 @@ async def update_admin_form_section_fields(
     await db.commit()
     await db.refresh(section)
     invalidate_form_schema_cache(section.form_family)
+    await log_admin_action(
+        type="form_section_updated",
+        title="Form Section Fields Updated",
+        detail=f"Updated fields for section '{section.title}' ({section.code}) in form '{section.form_family}' by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"form_family": section.form_family, "section_code": section.code},
+    )
 
     return FormSectionResponse(
         code=section.code,
@@ -4033,11 +4524,19 @@ async def delete_admin_form_section(
         raise HTTPException(status_code=404, detail=f"Form section '{clean_code}' not found.")
 
     fam = section.form_family
+    sec_title = section.title
     if section.storage_table is None:
         # Custom section — safe to delete definition
         await db.delete(section)
         await db.commit()
         invalidate_form_schema_cache(fam)
+        await log_admin_action(
+            type="form_section_deleted",
+            title="Form Section Deleted",
+            detail=f"Deleted custom section '{sec_title}' ({clean_code}) from form '{fam}' by {current_user.email}",
+            actor_email=current_user.email,
+            meta={"form_family": fam, "section_code": clean_code, "action": "deleted"},
+        )
         return {"message": f"Custom section '{clean_code}' deleted successfully.", "code": clean_code, "action": "deleted"}
     else:
         # Core section — retire (active = False)
@@ -4045,6 +4544,13 @@ async def delete_admin_form_section(
         section.updated_at = datetime.utcnow()
         await db.commit()
         invalidate_form_schema_cache(fam)
+        await log_admin_action(
+            type="form_section_deleted",
+            title="Form Section Retired",
+            detail=f"Retired core section '{sec_title}' ({clean_code}) from form '{fam}' by {current_user.email}",
+            actor_email=current_user.email,
+            meta={"form_family": fam, "section_code": clean_code, "action": "retired"},
+        )
         return {"message": f"Core section '{clean_code}' retired (deactivated) without deleting historical data.", "code": clean_code, "action": "retired"}
 
 
@@ -4191,6 +4697,13 @@ async def archive_admin_form_family(
 
     await db.commit()
     invalidate_form_schema_cache(clean_fam)
+    await log_admin_action(
+        type="form_family_archived",
+        title="Form Family Archived" if archive else "Form Family Restored",
+        detail=f"Form family '{clean_fam}' {'archived' if archive else 'restored'} ({len(sections)} sections) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"form_family": clean_fam, "is_archived": archive, "sections": len(sections)},
+    )
     return {
         "message": f"Form family '{clean_fam}' {'archived' if archive else 'unarchived'} successfully.",
         "family": clean_fam,
@@ -4274,6 +4787,13 @@ async def delete_admin_form_family(
 
     await db.commit()
     invalidate_form_schema_cache(clean_fam)
+    await log_admin_action(
+        type="form_family_deleted",
+        title="Form Family Deleted",
+        detail=f"Form family '{clean_fam}' deleted ({deleted_count} deleted, {retired_count} retired) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"form_family": clean_fam, "deleted": deleted_count, "retired": retired_count},
+    )
     return {
         "message": f"Form family '{clean_fam}' deleted successfully.",
         "family": clean_fam,

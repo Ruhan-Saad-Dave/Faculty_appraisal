@@ -227,6 +227,20 @@ async def upsert_my_appraisal(data: Dict[str, Any], current_user: CurrentUser, d
                         ))
                     await db.commit()
 
+    from src.setup.activity_logger import log_activity
+    staff_name = profile.full_name if profile else current_user.email
+    is_nt_submit = data.get("status") in _SUBMITTED_STATUSES
+    await log_activity(
+        type="nt_submission" if is_nt_submit else "nt_save",
+        title="Non-Teaching Appraisal Submitted" if is_nt_submit else "Non-Teaching Draft Saved",
+        detail=f"{staff_name} ({current_user.email}) {'submitted' if is_nt_submit else 'saved draft of'} non-teaching appraisal ({data.get('status') or 'Draft'})",
+        actor_email=current_user.email,
+        target_email=current_user.email,
+        category="faculty",
+        academic_year=data.get("academic_year"),
+        meta={"email": current_user.email, "role": profile.appraisal_role if profile else "non_teaching_staff", "status": data.get("status") or "Draft"},
+    )
+
     return appraisal
 
 
@@ -409,4 +423,16 @@ async def review_non_teaching(email: str, data: Dict[str, Any], current_user: Cu
 
     await db.commit()
     await db.refresh(appr)
+
+    from src.setup.activity_logger import log_activity
+    await log_activity(
+        type="nt_review",
+        title=f"Non-Teaching Reviewed ({primary_role.replace('_', ' ').title()})",
+        detail=f"{current_user.email} reviewed {target.full_name} ({clean_email}) — status: {next_status}",
+        actor_email=current_user.email,
+        target_email=clean_email,
+        category="faculty",
+        academic_year=academic_year,
+        meta={"staff_email": clean_email, "reviewer": current_user.email, "reviewer_role": primary_role, "status": next_status},
+    )
     return appr

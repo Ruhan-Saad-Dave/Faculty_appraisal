@@ -205,6 +205,18 @@ async def create_feedback(
             "size": feedback.attachment_size,
         }
 
+    from src.setup.activity_logger import log_activity
+    await log_activity(
+        type="feedback_submitted",
+        title="Feedback Submitted",
+        detail=f"{feedback.name} ({feedback.email}) submitted [{feedback.category}] feedback: {feedback.subject}",
+        actor_email=feedback.email,
+        target_email=feedback.email,
+        category="faculty",
+        meta={"email": feedback.email, "feedback_category": feedback.category, "subject": feedback.subject},
+        request=request,
+    )
+
     return {
         "success": True,
         "message": "Feedback saved.",

@@ -209,6 +209,14 @@ async def get_subordinates(
     all_sch_res = await db.execute(select(School))
     schools_map = {s.code.lower(): s for s in all_sch_res.scalars().all() if s.code}
 
+    from src.models.core import FormSectionDefinition as _FSD
+    from src.api.v1.appraisal import _compute_dynamic_totals
+    all_fsd_res = await db.execute(select(_FSD).where(_FSD.active == True))
+    fsd_by_family: dict[str, list] = defaultdict(list)
+    for sec in all_fsd_res.scalars().all():
+        if sec.form_family:
+            fsd_by_family[sec.form_family].append(sec)
+
     faculty_emails = [faculty.email for faculty, _ in rows]
     reviews_by_email: dict[str, list] = defaultdict(list)
     snapshots_by_email: dict[str, AppraisalSnapshot] = {}
@@ -238,17 +246,63 @@ async def get_subordinates(
         snapshot = snapshots_by_email.get(faculty.email)
         self_form = _extract_snapshot_form(snapshot)
         self_app = _extract_snapshot_applicability(snapshot)
-        # Check if CreativeSchool (SoMCS, SoHSS, SoD, SoAA or default_form=='creative')
+        # Check if CreativeSchool or Dynamic Custom Form
         sch_obj = schools_map.get((faculty.school or "").lower())
-        if sch_obj:
-            is_creative = (sch_obj.default_form == "creative")
+        snap_payload = snapshot.payload if (snapshot and isinstance(snapshot.payload, dict)) else {}
+        snap_totals = snap_payload.get("totals") if isinstance(snap_payload.get("totals"), dict) else {}
+        snap_family = (
+            snap_payload.get("form_family")
+            or (self_form.get("form_family") if isinstance(self_form, dict) else None)
+            or snap_totals.get("form_family")
+        )
+        # Preserve legacy 2025-2026 rendering unless the snapshot explicitly saved a custom form
+        if snap_family:
+            eff_family = str(snap_family).strip()
+        elif academic_year == "2025-2026":
+            eff_family = "creative" if (sch_obj and sch_obj.default_form == "creative") else "standard"
+        elif sch_obj and sch_obj.default_form:
+            eff_family = sch_obj.default_form
         else:
             school_norm = normalize_school(faculty.school)
-            is_creative = school_norm in NON_ENGINEERING_SCHOOLS
-        
-        has_c_d = (academic_year >= "2025-2026") if academic_year else False
+            eff_family = "creative" if school_norm in NON_ENGINEERING_SCHOOLS else "standard"
 
-        if is_creative:
+        dyn_secs = [s for s in fsd_by_family.get(eff_family, []) if s.storage_table is None]
+        is_dynamic_form = bool(eff_family not in ("standard", "creative") and (eff_family.startswith("custom_") or dyn_secs))
+        is_creative = (eff_family == "creative")
+
+        form_label = (
+            (next((s.family_label for s in dyn_secs if s.family_label), None))
+            or (sch_obj.form_label if (sch_obj and sch_obj.default_form == eff_family and sch_obj.form_label) else None)
+            or ("Creative Appraisal" if is_creative else ("Standard Appraisal" if eff_family == "standard" else eff_family))
+        )
+
+        has_c_d = (academic_year >= "2025-2026") if academic_year else False
+        dynamic_parts = []
+
+        if is_dynamic_form:
+            computed_dyn = _compute_dynamic_totals(self_form if isinstance(self_form, dict) else {}, dyn_secs, eff_family)
+            dynamic_parts = snap_totals.get("partTotals") or computed_dyn["partTotals"]
+
+            def _dyn_max(prefix: str, fallback_idx: int) -> float:
+                for p in dynamic_parts:
+                    if str(p.get("part", "")).lower().startswith(prefix):
+                        return float(p.get("max", 0) or 0)
+                return float(dynamic_parts[fallback_idx].get("max", 0) or 0) if fallback_idx < len(dynamic_parts) else 0.0
+
+            part_a_max = _dyn_max("part a", 0)
+            part_b_max = _dyn_max("part b", 1)
+            part_c_max = _dyn_max("part c", 2)
+            part_d_max = next(
+                (float(p.get("max", 0) or 0) for p in dynamic_parts if p.get("registrar_part") or str(p.get("part", "")).lower().startswith("part d")),
+                _dyn_max("part d", 3),
+            )
+            total_max = float(snap_totals.get("grandMax") or computed_dyn["grandMax"] or sum(float(p.get("max", 0) or 0) for p in dynamic_parts))
+            faculty_part_a_max = part_a_max
+            faculty_part_b_max = part_b_max
+            faculty_part_c_max = part_c_max
+            faculty_part_d_max = part_d_max
+            faculty_total_max = total_max
+        elif is_creative:
             part_a_max = 150
             part_b_max = 350
             part_c_max = 150 if has_c_d else 0
@@ -282,6 +336,10 @@ async def get_subordinates(
             "appraisal_role": faculty.appraisal_role,
             "designation": faculty.designation,
             "profile_picture_url": faculty.profile_picture_url,
+            "form_family": eff_family,
+            "form_label": form_label,
+            "is_dynamic_form": is_dynamic_form,
+            "dynamic_parts": dynamic_parts,
             "status": decl.status if decl else "pending",
             "part_d_status": decl.part_d_status if decl else "pending",
             "submitted_at": decl.submitted_at.isoformat() if decl and decl.submitted_at else None,
@@ -324,7 +382,10 @@ async def get_subordinates(
             role = rev.reviewer_role
             section_scores = rev.section_scores or {}
             app = _extract_review_applicability(section_scores)
-            if is_creative:
+            if is_dynamic_form:
+                rev_a_max, rev_b_max, rev_c_max, rev_d_max = part_a_max, part_b_max, part_c_max, part_d_max
+                rev_total_max = total_max
+            elif is_creative:
                 rev_c_max = 150.0 if has_c_d else 0.0
                 rev_d_max = 50.0 if has_c_d else 0.0
                 rev_a_max, rev_b_max = 150.0, 350.0
@@ -936,6 +997,23 @@ async def release_part_d(
         decl.grand_total = (decl.grand_total or 0) - old_part_d + part_d_value
 
     await db.commit()
+
+    from src.setup.activity_logger import log_activity
+    await log_activity(
+        type="part_d_released",
+        title="Registrar Released Part D",
+        detail=f"Registrar ({current_user.email}) released Part D score ({float(decl.part_d_total):.1f}) for {faculty_email}",
+        actor_email=current_user.email,
+        target_email=faculty_email,
+        category="faculty",
+        academic_year=academic_year,
+        meta={
+            "faculty_email": faculty_email,
+            "reviewer": current_user.email,
+            "part_d_total": float(decl.part_d_total),
+            "grand_total": float(decl.grand_total),
+        },
+    )
 
     return {
         "message": "Part D scores released successfully.",

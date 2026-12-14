@@ -5,6 +5,7 @@ from fastapi import Depends, HTTPException, status, Header
 from .database import get_db
 from typing import List, Optional, Annotated
 import os
+import re
 from dotenv import load_dotenv
 
 env_file = os.getenv("ENV_FILE")
@@ -55,33 +56,58 @@ def get_school_track(code: Optional[str]) -> Optional[str]:
         or _DYNAMIC_SCHOOL_TRACKS.get(norm.strip().lower() if norm else "")
     )
 
+_EXACT_SCHOOL_CODES = {
+    "socsea": "SoCSEA",
+    "sobb": "SoBB",
+    "soce": "SoCE",
+    "soemr": "SoEMR",
+    "socm": "SoCM",
+    "somcs": "SoMCS",
+    "sod": "SoD",
+    "soaa": "SoAA",
+    "sohss": "SoHSS",
+    "cisr": "CISR",
+}
+
+
 def normalize_school(school: Optional[str]) -> Optional[str]:
     if not school:
         return school
-    s = school.strip().lower()
-    
-    if "computer" in s or "csea" in s or "socsea" in s:
-        return "SoCSEA"
-    if "biotech" in s or "sobb" in s or "bioengineering" in s or "biology" in s:
-        return "SoBB"
-    if "civil" in s or "soce" in s:
-        return "SoCE"
-    if "emr" in s or "soemr" in s:
+    raw = school.strip()
+    s = raw.lower()
+
+    # 1. Exact known school code match
+    if s in _EXACT_SCHOOL_CODES:
+        return _EXACT_SCHOOL_CODES[s]
+
+    # 2. If the value is a single short code token (e.g. "SoDS", "SoAI", "SoTEST"),
+    # never substring-coerce it into an unrelated legacy school code.
+    if re.fullmatch(r"[a-z0-9_-]{2,16}", s):
+        return raw
+
+    # 3. Full human-readable school names (word-boundary matched, specific before generic)
+    if re.search(r"\b(soemr|emr|engineering,\s*management)\b", s):
         return "SoEMR"
-    if "commerce" in s or "management" in s or "socm" in s:
+    if re.search(r"\b(socsea|csea|computer science)\b", s):
+        return "SoCSEA"
+    if re.search(r"\b(sobb|bio-?engineering|bio-?science|biotech|biology)\b", s):
+        return "SoBB"
+    if re.search(r"\b(soce|continual education|civil engineering)\b", s):
+        return "SoCE"
+    if re.search(r"\b(socm|commerce|management)\b", s):
         return "SoCM"
-    if "media" in s or "communication" in s or "somcs" in s:
+    if re.search(r"\b(somcs|media|communication)\b", s):
         return "SoMCS"
-    if "design" in s or "sod" in s:
-        return "SoD"
-    if "architecture" in s or "soaa" in s:
+    if re.search(r"\b(soaa|applied arts|architecture)\b", s):
         return "SoAA"
-    if "humanities" in s or "social sciences" in s or "sohss" in s or "hss" in s:
+    if re.search(r"\b(sod|school of design)\b", s):
+        return "SoD"
+    if re.search(r"\b(sohss|hss|humanities|social sciences)\b", s):
         return "SoHSS"
-    if "cisr" in s:
+    if re.search(r"\bcisr\b", s):
         return "CISR"
-        
-    return school.strip()
+
+    return raw
 
 def normalize_role(role: str) -> str:
     if not role:

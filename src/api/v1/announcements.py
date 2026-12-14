@@ -5,6 +5,7 @@ from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
 from src.models.core import Announcement, FacultyProfile, VALID_ANNOUNCEMENT_AUDIENCES
 from src.setup.email_utils import send_announcement_emails
+from src.setup.activity_logger import log_admin_action
 from pydantic import BaseModel, field_validator
 from typing import Optional
 
@@ -17,7 +18,7 @@ _ADMIN_ROLES = {"admin", "super_admin"}
 
 
 def _check_admin(current_user):
-    if "admin" not in current_user.roles:
+    if not any(r in current_user.roles for r in ("admin", "super_admin")):
         raise HTTPException(status_code=403, detail="Admin role required")
 
 
@@ -163,6 +164,14 @@ async def create_announcement(
                 current_user.email,
             )
 
+    await log_admin_action(
+        type="announcement_created",
+        title="Announcement Posted",
+        detail=f"Posted announcement '{announcement.title}' (audience={announcement.audience}) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"id": announcement.id, "audience": announcement.audience, "send_email": data.send_email},
+    )
+
     return {"message": "Announcement created", "id": announcement.id}
 
 
@@ -186,6 +195,13 @@ async def update_announcement(
 
     await db.commit()
     await db.refresh(announcement)
+    await log_admin_action(
+        type="announcement_updated",
+        title="Announcement Updated",
+        detail=f"Updated announcement '{announcement.title}' (#{announcement.id}) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"id": announcement.id, "audience": announcement.audience, "is_active": announcement.is_active},
+    )
     return {"message": "Announcement updated", "id": announcement.id}
 
 
@@ -203,6 +219,15 @@ async def delete_announcement(
     if not announcement:
         raise HTTPException(status_code=404, detail="Announcement not found")
 
+    ann_title = announcement.title
+    ann_aud = announcement.audience
     await db.delete(announcement)
     await db.commit()
+    await log_admin_action(
+        type="announcement_deleted",
+        title="Announcement Deleted",
+        detail=f"Deleted announcement '{ann_title}' (#{announcement_id}) by {current_user.email}",
+        actor_email=current_user.email,
+        meta={"id": announcement_id, "audience": ann_aud},
+    )
     return {"message": f"Announcement {announcement_id} deleted"}

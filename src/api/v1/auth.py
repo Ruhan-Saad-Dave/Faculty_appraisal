@@ -11,7 +11,7 @@ from src.models.core import FacultyProfile, PasswordResetToken, MfaOtp
 from src.schema.core import FacultyProfileCreate, FacultyProfileUpdate
 from src.crud.core import get_faculty_by_email
 from src.setup.email_utils import send_verification_email, send_reset_email, send_mfa_email, send_sms_otp
-from src.setup.activity_logger import log_activity
+from src.setup.activity_logger import log_activity, log_security_event
 from typing import Optional
 from pathlib import Path
 import uuid
@@ -154,23 +154,48 @@ async def _profile_dict(user: FacultyProfile, db: AsyncSession) -> dict:
 
 
 @router.post("/login", response_model=LoginResponse)
-async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
+async def login(data: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     # Reload env vars dynamically on each request to pick up admin config changes immediately
     load_dotenv(override=True)
     
     await check_rate_limit(f"login:{data.email.lower()}", max_requests=5, window_seconds=60)
 
+    clean_login_email = data.email.strip().lower()
     user = await get_faculty_by_email(db, data.email)
     if not user or not verify_password(data.password, user.password_hash):
+        await log_security_event(
+            type="login_failed",
+            title="Login Failed" if user else "Login Failed (Unregistered)",
+            detail=f"Invalid password attempt for {clean_login_email}" if user else f"Failed login attempt for unregistered email {clean_login_email}",
+            actor_email=clean_login_email,
+            meta={"email": clean_login_email, "statusCode": 401, "endpoint": "/api/v1/auth/login"},
+            request=request,
+        )
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     if not user.is_active:
+        await log_security_event(
+            type="login_failed",
+            title="Login Blocked (Inactive Account)",
+            detail=f"Inactive account {user.full_name} ({user.email}) attempted to sign in",
+            actor_email=user.email,
+            meta={"email": user.email, "role": user.appraisal_role, "statusCode": 403, "endpoint": "/api/v1/auth/login"},
+            request=request,
+        )
         raise HTTPException(
             status_code=403,
             detail="Account is inactive. Please contact administrator."
         )
 
     if not user.is_verified:
+        await log_security_event(
+            type="login_failed",
+            title="Login Blocked (Unverified Email)",
+            detail=f"Unverified account {user.full_name} ({user.email}) attempted to sign in",
+            actor_email=user.email,
+            meta={"email": user.email, "role": user.appraisal_role, "statusCode": 403, "endpoint": "/api/v1/auth/login"},
+            request=request,
+        )
         raise HTTPException(
             status_code=403,
             detail="Please verify your email address before logging in."
@@ -229,11 +254,16 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
         "departments": profile_data.get("departments", []),
     })
 
+    is_admin_role = user.appraisal_role in ("admin", "super_admin")
     await log_activity(
-        type="login",
-        title="Faculty Login",
-        detail=f"{user.full_name} logged in to the appraisal portal",
-        meta={"email": user.email, "role": user.appraisal_role, "school": user.school}
+        type="admin_login" if is_admin_role else "login",
+        title="Admin Login" if is_admin_role else "User Login",
+        detail=f"{user.full_name} ({user.appraisal_role}) logged in",
+        actor_email=user.email,
+        target_email=user.email,
+        category="admin" if is_admin_role else "faculty",
+        meta={"email": user.email, "role": user.appraisal_role, "school": user.school},
+        request=request,
     )
 
     return {
@@ -243,7 +273,7 @@ async def login(data: LoginRequest, db: AsyncSession = Depends(get_db)):
     }
 
 @router.post("/verify-mfa", response_model=LoginResponse)
-async def verify_mfa(data: VerifyMfaRequest, db: AsyncSession = Depends(get_db)):
+async def verify_mfa(data: VerifyMfaRequest, request: Request, db: AsyncSession = Depends(get_db)):
     await check_rate_limit(f"mfa:{data.mfa_token}", max_requests=10, window_seconds=60)
     
     result = await db.execute(
@@ -256,9 +286,24 @@ async def verify_mfa(data: VerifyMfaRequest, db: AsyncSession = Depends(get_db))
     mfa_entry = result.scalar_one_or_none()
     
     if not mfa_entry:
+        await log_security_event(
+            type="mfa_failed",
+            title="MFA Verification Failed (Expired/Invalid)",
+            detail="Invalid, expired, or already used MFA verification token submitted",
+            meta={"statusCode": 400, "endpoint": "/api/v1/auth/verify-mfa"},
+            request=request,
+        )
         raise HTTPException(status_code=400, detail="Invalid, expired, or already used verification code")
         
     if mfa_entry.otp_code != data.code.strip():
+        await log_security_event(
+            type="mfa_failed",
+            title="MFA Verification Failed (Wrong OTP)",
+            detail=f"Incorrect 6-digit MFA code entered for {mfa_entry.email}",
+            actor_email=mfa_entry.email,
+            meta={"email": mfa_entry.email, "statusCode": 400, "endpoint": "/api/v1/auth/verify-mfa"},
+            request=request,
+        )
         raise HTTPException(status_code=400, detail="Incorrect verification code")
         
     mfa_entry.used = True
@@ -282,11 +327,16 @@ async def verify_mfa(data: VerifyMfaRequest, db: AsyncSession = Depends(get_db))
         "departments": profile_data.get("departments", []),
     })
     
+    is_admin_role = user.appraisal_role in ("admin", "super_admin")
     await log_activity(
-        type="login",
-        title="Faculty Login",
-        detail=f"{user.full_name} logged in to the appraisal portal (MFA verified)",
-        meta={"email": user.email, "role": user.appraisal_role, "school": user.school}
+        type="admin_login" if is_admin_role else "login",
+        title="Admin Login (MFA)" if is_admin_role else "User Login (MFA)",
+        detail=f"{user.full_name} ({user.appraisal_role}) logged in (MFA verified)",
+        actor_email=user.email,
+        target_email=user.email,
+        category="admin" if is_admin_role else "faculty",
+        meta={"email": user.email, "role": user.appraisal_role, "school": user.school},
+        request=request,
     )
 
     return {
@@ -543,13 +593,29 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 @router.post("/change-password")
-async def change_password(data: ChangePasswordRequest, current_user: CurrentUser, db: AsyncSession = Depends(get_db)):
+async def change_password(data: ChangePasswordRequest, request: Request, current_user: CurrentUser, db: AsyncSession = Depends(get_db)):
     user = await get_faculty_by_email(db, current_user.email)
     if not verify_password(data.current_password, user.password_hash):
+        await log_security_event(
+            type="login_failed",
+            title="Password Change Failed",
+            detail=f"{user.full_name} ({user.email}) entered incorrect current password",
+            actor_email=user.email,
+            meta={"email": user.email, "endpoint": "/api/v1/auth/change-password"},
+            request=request,
+        )
         raise HTTPException(status_code=400, detail="Incorrect current password")
 
     user.password_hash = get_password_hash(data.new_password)
     await db.commit()
+    await log_security_event(
+        type="password_changed",
+        title="Password Changed",
+        detail=f"{user.full_name} ({user.email}) changed their account password",
+        actor_email=user.email,
+        meta={"email": user.email, "role": user.appraisal_role},
+        request=request,
+    )
     return {"message": "Password changed successfully"}
 
 @router.post("/forgot-password")
@@ -622,7 +688,7 @@ async def forgot_password(request: Request, data: dict, db: AsyncSession = Depen
     return {"message": "If that email is registered, a reset link has been sent."}
 
 @router.post("/reset-password")
-async def reset_password(data: dict, db: AsyncSession = Depends(get_db)):
+async def reset_password(data: dict, request: Request, db: AsyncSession = Depends(get_db)):
     raw_token = data.get("token", "")
     new_password = data.get("new_password", "")
 
@@ -650,4 +716,12 @@ async def reset_password(data: dict, db: AsyncSession = Depends(get_db)):
     user.password_hash = get_password_hash(new_password)
     reset_token.used = True
     await db.commit()
+    await log_security_event(
+        type="password_reset",
+        title="Password Reset Completed",
+        detail=f"{user.full_name} ({user.email}) completed password reset via token",
+        actor_email=user.email,
+        meta={"email": user.email, "role": user.appraisal_role},
+        request=request,
+    )
     return {"message": "Password reset successfully."}

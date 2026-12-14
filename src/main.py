@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from .api.v1 import router as api_v1_router
 from .setup.admin_views import create_admin
 from .setup.errors import AppError
+from .setup.activity_logger import log_security_event
 
 # Configure Logging
 logging.basicConfig(level=logging.INFO)
@@ -161,6 +162,39 @@ async def log_requests(request: Request, call_next):
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
+    # Record server-side security events (401/403/429) centrally in activity_logs.
+    # Skip /auth/login 401/403 since auth.py logs richer login_failed events directly.
+    path = request.url.path or ""
+    if exc.status_code in (401, 403, 429) and path.startswith("/api/") and not (
+        path.endswith("/auth/login") and exc.status_code in (401, 403)
+    ):
+        sec_type = (
+            "rate_limited" if exc.status_code == 429
+            else "unauthorized" if exc.status_code == 401
+            else "forbidden"
+        )
+        sec_title = (
+            "Rate Limit Exceeded" if exc.status_code == 429
+            else "Unauthorized Access Attempt" if exc.status_code == 401
+            else "Forbidden Access Attempt"
+        )
+        detail_msg = (
+            exc.detail.get("message", exc.detail.get("detail", str(exc.detail)))
+            if isinstance(exc.detail, dict)
+            else str(exc.detail or sec_title)
+        )
+        await log_security_event(
+            type=sec_type,
+            title=sec_title,
+            detail=f"{request.method} {path} — {detail_msg}",
+            meta={
+                "statusCode": exc.status_code,
+                "method": request.method,
+                "endpoint": path,
+            },
+            request=request,
+        )
+
     if isinstance(exc.detail, dict):
         msg = exc.detail.get("message", exc.detail.get("detail", "Error"))
         return JSONResponse(

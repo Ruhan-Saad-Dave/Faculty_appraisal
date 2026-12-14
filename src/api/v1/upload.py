@@ -188,6 +188,18 @@ async def upload_file(
         rel = os.path.relpath(str(local_path), str(storage_root)).replace("\\", "/")
         file_url = f"/api/v1/upload/view/{rel}"
         logger.info(f"[DEBUG UPLOAD] Returning local file URL: {file_url}")
+        from src.setup.activity_logger import log_activity
+        await log_activity(
+            type="document_uploaded",
+            title="Supporting Document Uploaded",
+            detail=f"{current_user.email} uploaded '{safe_name}' ({round(len(file_bytes) / 1024, 1)} KB)",
+            actor_email=current_user.email,
+            target_email=current_user.email,
+            category="faculty",
+            academic_year=str(active_year),
+            meta={"email": current_user.email, "file_name": safe_name, "content_type": content_type},
+            request=request,
+        )
         return {
             "url":      file_url,
             "publicId": rel,
@@ -215,6 +227,18 @@ async def upload_file(
         )
         file_url = f"/api/v1/upload/view/{object_key}"
         logger.info(f"[DEBUG UPLOAD] GCS upload successful. Returning: {file_url}")
+        from src.setup.activity_logger import log_activity
+        await log_activity(
+            type="document_uploaded",
+            title="Supporting Document Uploaded",
+            detail=f"{current_user.email} uploaded '{safe_name}' ({round(len(file_bytes) / 1024, 1)} KB)",
+            actor_email=current_user.email,
+            target_email=current_user.email,
+            category="faculty",
+            academic_year=str(active_year),
+            meta={"email": current_user.email, "file_name": safe_name, "content_type": content_type},
+            request=request,
+        )
         return {
             "url":      file_url,
             "publicId": object_key,

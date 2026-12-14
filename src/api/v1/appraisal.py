@@ -533,7 +533,7 @@ async def shred_form(db: AsyncSession, email: str, year: str, form_data: Dict[st
             for idx, item in enumerate(c_items):
                 if not isinstance(item, dict):
                     continue
-                score_val = _safe_num(item.get("score") or item.get("selfScore") or 0)
+                score_val = _extract_dynamic_row_score(item)
                 hod_val = item.get("hodScore") if "hodScore" in item else item.get("hod_score")
                 dir_val = item.get("directorScore") if "directorScore" in item else item.get("director_score")
                 dean_val = item.get("deanScore") if "deanScore" in item else item.get("dean_score")
@@ -798,7 +798,7 @@ async def shred_form(db: AsyncSession, email: str, year: str, form_data: Dict[st
         for idx, item in enumerate(c_items):
             if not isinstance(item, dict):
                 continue
-            score_val = _safe_num(item.get("score") or item.get("selfScore") or 0)
+            score_val = _extract_dynamic_row_score(item)
             hod_val = item.get("hodScore") if "hodScore" in item else item.get("hod_score")
             dir_val = item.get("directorScore") if "directorScore" in item else item.get("director_score")
             dean_val = item.get("deanScore") if "deanScore" in item else item.get("dean_score")
@@ -838,6 +838,87 @@ async def shred_form(db: AsyncSession, email: str, year: str, form_data: Dict[st
         )
     else:
         logger.info(f"shred_form: {total_added} total rows queued for {email}/{year}")
+
+
+def _extract_dynamic_row_score(item: dict) -> float:
+    """Extract self/faculty score from a dynamic table row regardless of column naming."""
+    if not isinstance(item, dict):
+        return 0.0
+    for key in (
+        "score", "selfScore", "self_score", "selfMarks", "self_marks",
+        "Faculty Score", "Self Score", "faculty_score", "facultyScore",
+    ):
+        val = item.get(key)
+        if val is not None and val != "":
+            return _safe_num(val)
+    for k, v in item.items():
+        norm = " ".join(str(k or "").strip().lower().split())
+        if norm in ("faculty score", "self score", "faculty_score", "self_score") and v is not None and v != "":
+            return _safe_num(v)
+    return 0.0
+
+
+def _compute_dynamic_totals(form_data: dict, active_sections: list, form_family: str) -> dict:
+    """
+    Authoritatively compute per-part and grand totals from a dynamic form payload
+    and its FormSectionDefinition records so declarations & admin analytics never store 0.0.
+    """
+    parts_order: list[str] = []
+    parts_map: dict[str, dict] = {}
+    for sec in sorted(active_sections, key=lambda s: (getattr(s, "order", 0) or 0, str(getattr(s, "code", "")))):
+        if getattr(sec, "storage_table", None) is not None:
+            continue
+        part_name = (getattr(sec, "part", None) or "Part A").strip()
+        if part_name not in parts_map:
+            parts_order.append(part_name)
+            parts_map[part_name] = {
+                "part": part_name,
+                "score": 0.0,
+                "max": 0.0,
+                "registrar_part": bool(getattr(sec, "registrar_part", False)),
+            }
+        elif getattr(sec, "registrar_part", False):
+            parts_map[part_name]["registrar_part"] = True
+
+        sec_max = float(getattr(sec, "max_marks", 0) or 0)
+        parts_map[part_name]["max"] += sec_max
+
+        raw_val = form_data.get(sec.section_key) or form_data.get(sec.code)
+        rows = raw_val if isinstance(raw_val, list) else ([raw_val] if isinstance(raw_val, dict) else [])
+        sec_sum = sum(_extract_dynamic_row_score(r) for r in rows if isinstance(r, dict))
+        if sec_max > 0:
+            sec_sum = min(sec_sum, sec_max)
+        parts_map[part_name]["score"] = round(parts_map[part_name]["score"] + sec_sum, 2)
+
+    part_totals = [parts_map[p] for p in parts_order]
+    grand_total = round(sum(p["score"] for p in part_totals), 2)
+    grand_max = round(sum(p["max"] for p in part_totals), 2)
+
+    def _slot(prefix: str, fallback_idx: int) -> float:
+        for p in part_totals:
+            if p["part"].lower().startswith(prefix):
+                return p["score"]
+        return part_totals[fallback_idx]["score"] if fallback_idx < len(part_totals) else 0.0
+
+    part_a = _slot("part a", 0)
+    part_b = _slot("part b", 1)
+    part_c = _slot("part c", 2)
+    part_d = next(
+        (p["score"] for p in part_totals if p["registrar_part"] or p["part"].lower().startswith("part d")),
+        _slot("part d", 3),
+    )
+
+    return {
+        "form_family": form_family,
+        "partTotals": part_totals,
+        "partATotal": round(part_a, 2),
+        "partBTotal": round(part_b, 2),
+        "partCTotal": round(part_c, 2),
+        "partDTotal": round(part_d, 2),
+        "grandTotal": grand_total,
+        "grandMax": grand_max,
+    }
+
 
 @router.post("/submit")
 async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: AsyncSession = Depends(get_db)):
@@ -963,6 +1044,26 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
         data["review_chain"] = review_chain
         data["next_reviewer"] = next_reviewer
         data["next_reviewer_role"] = next_reviewer_role
+
+        # Authoritatively compute dynamic form totals when a custom form is submitted
+        # (protects declarations & Admin Marks/Exports even if the client sends totals={})
+        if form_family != "standard" and active_sections:
+            computed_dyn = _compute_dynamic_totals(form, active_sections, form_family)
+            if computed_dyn["partTotals"]:
+                if not isinstance(totals, dict) or _safe_num(totals.get("grandTotal")) <= 0:
+                    totals = {**(totals if isinstance(totals, dict) else {}), **computed_dyn}
+                else:
+                    totals = {
+                        **computed_dyn,
+                        **totals,
+                        "form_family": form_family,
+                        "partTotals": totals.get("partTotals") or computed_dyn["partTotals"],
+                        "grandMax": totals.get("grandMax") or computed_dyn["grandMax"],
+                    }
+                data["totals"] = totals
+                data["form_family"] = form_family
+                if isinstance(form, dict) and "form_family" not in form:
+                    form["form_family"] = form_family
 
         # Determine initial Part D status:
         # Standard appraisal forms require Part D Registrar review ('pending').

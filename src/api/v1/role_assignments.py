@@ -215,6 +215,17 @@ async def transfer_role(
     await db.commit()
     await db.refresh(new_assignment)
 
+    from src.setup.activity_logger import log_admin_action
+    await log_admin_action(
+        type="role_assigned",
+        title=f"{new_assignment.role_type} Role Transferred",
+        detail=f"Transferred {new_assignment.role_type} ({new_assignment.scope_id}) to {incoming_user.full_name} ({incoming_user.email}) by {current_user.email}",
+        actor_email=current_user.email,
+        target_email=incoming_user.email,
+        academic_year=new_assignment.academic_year,
+        meta={"email": incoming_user.email, "role_type": new_assignment.role_type, "scope": new_assignment.scope_id},
+    )
+
     return {
         "assignment_id": str(new_assignment.id),
         "role_type": new_assignment.role_type,
@@ -311,4 +322,16 @@ async def remove_role(
             user.appraisal_role = "faculty"
 
     await db.commit()
+
+    from src.setup.activity_logger import log_admin_action
+    await log_admin_action(
+        type="role_revoked",
+        title=f"{body.role_type} Role Removed",
+        detail=f"Removed {body.role_type} role ({assignment.scope_id}) from {user.email if user else assignment.user_id} by {current_user.email}",
+        actor_email=current_user.email,
+        target_email=user.email if user else None,
+        academic_year=assignment.academic_year,
+        meta={"email": user.email if user else "", "role_type": body.role_type, "scope": assignment.scope_id},
+    )
+
     return {"message": f"Active {body.role_type} role assignment removed successfully."}
