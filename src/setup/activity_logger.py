@@ -67,6 +67,7 @@ ADMIN_TYPES = frozenset({
     "maintenance_started",
     "maintenance_stopped",
     "analytics_access_updated",
+    "ai_form_draft_generated",
 })
 
 # Verbose non-critical events that can be paused when AUDIT_LOGGING=false
