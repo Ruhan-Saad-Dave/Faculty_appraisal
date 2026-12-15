@@ -58,14 +58,26 @@ def get_school_track(code: Optional[str]) -> Optional[str]:
 
 _EXACT_SCHOOL_CODES = {
     "socsea": "SoCSEA",
+    "csea": "SoCSEA",
     "sobb": "SoBB",
+    "biotech": "SoBB",
+    "biology": "SoBB",
     "soce": "SoCE",
     "soemr": "SoEMR",
+    "emr": "SoEMR",
     "socm": "SoCM",
+    "commerce": "SoCM",
+    "management": "SoCM",
     "somcs": "SoMCS",
+    "media": "SoMCS",
+    "communication": "SoMCS",
     "sod": "SoD",
+    "design": "SoD",
     "soaa": "SoAA",
+    "architecture": "SoAA",
     "sohss": "SoHSS",
+    "hss": "SoHSS",
+    "humanities": "SoHSS",
     "cisr": "CISR",
 }
 

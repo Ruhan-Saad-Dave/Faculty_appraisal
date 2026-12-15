@@ -64,6 +64,7 @@ class FormSectionDefinition(Base):
     part_guideline = Column(String, nullable=True)
     registrar_part = Column(Boolean, nullable=False, default=False)
     family_label = Column(String, nullable=True)
+    version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -103,6 +104,7 @@ class Declaration(Base):
     part_d_status = Column(String, nullable=False, default='pending')
     part_d_released_at = Column(DateTime(timezone=True), nullable=True)
     part_d_released_by = Column(UUID(as_uuid=True), ForeignKey("faculty_profiles.id", ondelete="SET NULL"), nullable=True)
+    version = Column(Integer, nullable=False, default=1)
 
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -155,6 +157,7 @@ class AppraisalSnapshot(Base):
     faculty_email = Column(String, nullable=False)
     academic_year = Column(String, nullable=False)
     payload = Column(JSONB, nullable=False)
+    version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -301,5 +304,25 @@ class School(Base):
     order = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class MaintenanceAlert(Base):
+    """Singleton row (id=1) tracking scheduled server maintenance countdown broadcasts."""
+    __tablename__ = "maintenance_alerts"
+
+    id = Column(Integer, primary_key=True, default=1)
+    alert_id = Column(String(64), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=False)
+    duration_minutes = Column(Integer, nullable=False, default=10)
+    message = Column(
+        String(500),
+        nullable=False,
+        default="Scheduled server maintenance in 10 minutes. Please save all your work immediately to avoid losing unsaved changes.",
+    )
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    scheduled_shutdown_at = Column(DateTime(timezone=True), nullable=True)
+    started_by = Column(String(255), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
 
 

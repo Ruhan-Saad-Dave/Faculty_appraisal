@@ -4,6 +4,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
+from src.setup.locking import apply_row_lock
 from src.models.non_teaching import (
     NonTeachingAppraisal,
     NTWorkflowTemplate, NTWorkflowTemplateStep, NTWorkflowAssignment,
@@ -343,7 +344,14 @@ async def review_non_teaching(email: str, data: Dict[str, Any], current_user: Cu
     academic_year = data.get('academic_year')
     if not academic_year:
         raise HTTPException(status_code=422, detail="academic_year is required")
-    appr = await crud.get_non_teaching_appraisal(db, email, academic_year)
+    appr_res = await db.execute(apply_row_lock(
+        select(NonTeachingAppraisal).where(
+            NonTeachingAppraisal.staff_email == email,
+            NonTeachingAppraisal.academic_year == academic_year,
+        ),
+        db,
+    ))
+    appr = appr_res.scalar_one_or_none() or await crud.get_non_teaching_appraisal(db, email, academic_year)
     if not appr:
         raise HTTPException(status_code=404, detail="Appraisal not found")
 

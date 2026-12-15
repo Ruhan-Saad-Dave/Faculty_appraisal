@@ -40,6 +40,7 @@ from src.models.part_b import (
 )
 from src.setup.local_auth import get_password_hash
 from src.setup.activity_logger import log_activity, log_admin_action, infer_category
+from src.setup.locking import apply_row_lock, verify_optimistic_version, bump_version
 from src.schema.core import SchoolCreate, SchoolUpdate
 from src.setup.form_registry import get_form_registry, validate_and_resolve_form_config, resolve_school_form_fields
 from pydantic import BaseModel, EmailStr
@@ -4226,6 +4227,7 @@ async def list_admin_form_schemas(
             partGuideline=s.part_guideline,
             registrar_part=bool(s.registrar_part),
             registrarPart=bool(s.registrar_part),
+            version=int(s.version or 1),
             created_at=s.created_at,
             updated_at=s.updated_at,
         )
@@ -4337,12 +4339,15 @@ async def update_admin_form_section_metadata(
     _check_admin(current_user)
 
     clean_code = code.strip()
-    result = await db.execute(
-        select(FormSectionDefinition).where(FormSectionDefinition.code == clean_code)
-    )
+    result = await db.execute(apply_row_lock(
+        select(FormSectionDefinition).where(FormSectionDefinition.code == clean_code),
+        db,
+    ))
     section = result.scalar_one_or_none()
     if not section:
         raise HTTPException(status_code=404, detail=f"Form section '{clean_code}' not found.")
+
+    verify_optimistic_version(section.version, data.expected_version, resource_name=f"form section '{clean_code}'")
 
     if data.title is not None:
         clean_title = data.title.strip()
@@ -4383,7 +4388,7 @@ async def update_admin_form_section_metadata(
     if data.family_label is not None:
         section.family_label = data.family_label
 
-    section.updated_at = datetime.utcnow()
+    bump_version(section)
     await db.commit()
     await db.refresh(section)
     invalidate_form_schema_cache(section.form_family)
@@ -4416,6 +4421,7 @@ async def update_admin_form_section_metadata(
         partGuideline=section.part_guideline,
         registrar_part=bool(section.registrar_part),
         registrarPart=bool(section.registrar_part),
+        version=int(section.version or 1),
         created_at=section.created_at,
         updated_at=section.updated_at,
     )
@@ -4435,21 +4441,26 @@ async def update_admin_form_section_fields(
     _check_admin(current_user)
 
     clean_code = code.strip()
-    result = await db.execute(
-        select(FormSectionDefinition).where(FormSectionDefinition.code == clean_code)
-    )
+    result = await db.execute(apply_row_lock(
+        select(FormSectionDefinition).where(FormSectionDefinition.code == clean_code),
+        db,
+    ))
     section = result.scalar_one_or_none()
     if not section:
         raise HTTPException(status_code=404, detail=f"Form section '{clean_code}' not found.")
 
     raw_fields: List[Any] = []
     table_order: Optional[List[str]] = None
+    expected_version = None
 
     if isinstance(payload, list):
         raw_fields = payload
     elif isinstance(payload, dict):
         raw_fields = payload.get("fields", [])
         table_order = payload.get("tableOrder") if "tableOrder" in payload else payload.get("table_order")
+        expected_version = payload.get("expected_version") if "expected_version" in payload else payload.get("expectedVersion")
+
+    verify_optimistic_version(section.version, expected_version, resource_name=f"form section '{clean_code}'")
 
     # Validate and normalize with key locking enforcement
     normalized_fields = validate_and_normalize_fields(
@@ -4465,7 +4476,7 @@ async def update_admin_form_section_fields(
         section.table_order = table_order
         flag_modified(section, "table_order")
 
-    section.updated_at = datetime.utcnow()
+    bump_version(section)
     await db.commit()
     await db.refresh(section)
     invalidate_form_schema_cache(section.form_family)
@@ -4497,6 +4508,7 @@ async def update_admin_form_section_fields(
         partGuideline=section.part_guideline,
         registrar_part=bool(section.registrar_part),
         registrarPart=bool(section.registrar_part),
+        version=int(section.version or 1),
         created_at=section.created_at,
         updated_at=section.updated_at,
     )

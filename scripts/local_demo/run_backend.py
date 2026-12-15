@@ -63,6 +63,19 @@ def ensure_seeded():
         print("[PBAS Local Demo] demo.db not found — generating fresh dummy database...")
         import seed_demo_db
         asyncio.run(seed_demo_db.seed_all())
+    else:
+        # Ensure any newly added ORM tables & columns exist on older demo.db files
+        async def _sync_new_tables():
+            from sqlalchemy import text as _text
+            from src.setup.database import Base, engine
+            import src.models  # noqa: F401
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+                for tbl in ("appraisal_snapshots", "declarations", "form_section_definitions"):
+                    cols = {r[1] for r in (await conn.execute(_text(f'PRAGMA table_info("{tbl}")'))).fetchall()}
+                    if cols and "version" not in cols:
+                        await conn.execute(_text(f'ALTER TABLE "{tbl}" ADD COLUMN version INTEGER NOT NULL DEFAULT 1'))
+        asyncio.run(_sync_new_tables())
 
 
 if __name__ == "__main__":

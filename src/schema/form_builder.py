@@ -104,6 +104,8 @@ class FormSectionCreate(BaseModel):
     registrarPart: Optional[bool] = None
     family_label: Optional[str] = None
     familyLabel: Optional[str] = None
+    expected_version: Optional[int] = None
+    expectedVersion: Optional[int] = None
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     @model_validator(mode="before")
@@ -141,6 +143,8 @@ class FormSectionUpdate(BaseModel):
     registrarPart: Optional[bool] = None
     family_label: Optional[str] = None
     familyLabel: Optional[str] = None
+    expected_version: Optional[int] = None
+    expectedVersion: Optional[int] = None
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
     @model_validator(mode="before")
@@ -157,6 +161,8 @@ class FormSectionUpdate(BaseModel):
                 data["registrar_part"] = data["registrarPart"]
             if "family_label" not in data and "familyLabel" in data:
                 data["family_label"] = data["familyLabel"]
+            if "expected_version" not in data and "expectedVersion" in data:
+                data["expected_version"] = data["expectedVersion"]
         return data
 
 
@@ -197,6 +203,7 @@ class FormSectionResponse(BaseModel):
     registrarPart: Optional[bool] = None
     family_label: Optional[str] = None
     familyLabel: Optional[str] = None
+    version: int = 1
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)

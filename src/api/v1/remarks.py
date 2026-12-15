@@ -6,6 +6,7 @@ from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser, NON_ENGINEERING_SCHOOLS, normalize_school
 from src.models.core import AppraisalReview, Declaration, FacultyProfile, ReviewerSnapshot, AppraisalSnapshot
 from src.setup.activity_logger import log_activity
+from src.setup.locking import apply_row_lock, bump_version
 from src.crud.core import create_or_update_review
 from src.schema.core import AppraisalReviewBase
 from typing import Dict, Any, Optional
@@ -615,12 +616,13 @@ async def handle_review(
                 detail="HOD review was not active for this school in the selected academic year."
             )
 
-    decl_res = await db.execute(
+    decl_res = await db.execute(apply_row_lock(
         select(Declaration).where(
             Declaration.faculty_email == email,
             Declaration.academic_year == academic_year,
-        )
-    )
+        ),
+        db,
+    ))
     decl = decl_res.scalar_one_or_none()
 
     if role == "vc" and decl and decl.part_d_status != "released" and not _is_rejection_request(data):

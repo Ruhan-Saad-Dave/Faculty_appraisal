@@ -8,6 +8,7 @@ from src.models.core import (
     FormSectionDefinition, AppraisalConfig, ReviewerSnapshot, CustomSectionRow
 )
 from src.setup.activity_logger import log_activity
+from src.setup.locking import apply_row_lock, verify_optimistic_version, bump_version
 from src.crud.core import create_or_update_declaration
 from src.models import part_a as models_a
 from src.models import part_b as models_b
@@ -281,6 +282,7 @@ async def get_snapshot(request: Request, academic_year: str, current_user: Curre
         "faculty_email": snapshot.faculty_email,
         "academic_year": snapshot.academic_year,
         "payload": payload,
+        "version": int(snapshot.version or 1),
         "created_at": snapshot.created_at,
         "updated_at": snapshot.updated_at,
         **metadata
@@ -391,9 +393,12 @@ async def upsert_snapshot(data: Dict[str, Any], current_user: CurrentUser, db: A
     if not academic_year:
         raise HTTPException(status_code=422, detail="academic_year is required")
 
-    decl_res = await db.execute(select(Declaration).where(
-        Declaration.faculty_email == current_user.email,
-        Declaration.academic_year == academic_year
+    decl_res = await db.execute(apply_row_lock(
+        select(Declaration).where(
+            Declaration.faculty_email == current_user.email,
+            Declaration.academic_year == academic_year
+        ),
+        db,
     ))
     existing_decl = decl_res.scalar_one_or_none()
     from src.api.v1.remarks import REJECTED_STATUSES
@@ -403,21 +408,29 @@ async def upsert_snapshot(data: Dict[str, Any], current_user: CurrentUser, db: A
             detail="Your appraisal has already been submitted and cannot be modified.",
         )
 
+    expected_version = data.get("expected_version") if "expected_version" in data else data.get("expectedVersion")
+
     try:
-        result = await db.execute(select(AppraisalSnapshot).where(
-            AppraisalSnapshot.faculty_email == current_user.email,
-            AppraisalSnapshot.academic_year == academic_year
+        result = await db.execute(apply_row_lock(
+            select(AppraisalSnapshot).where(
+                AppraisalSnapshot.faculty_email == current_user.email,
+                AppraisalSnapshot.academic_year == academic_year
+            ),
+            db,
         ))
         db_snapshot = result.scalar_one_or_none()
 
         if db_snapshot:
+            verify_optimistic_version(db_snapshot.version, expected_version, resource_name="appraisal draft")
             db_snapshot.payload = payload
             flag_modified(db_snapshot, "payload")
+            bump_version(db_snapshot)
         else:
             db_snapshot = AppraisalSnapshot(
                 faculty_email=current_user.email,
                 academic_year=academic_year,
-                payload=payload
+                payload=payload,
+                version=1,
             )
             db.add(db_snapshot)
 
@@ -463,7 +476,11 @@ async def upsert_snapshot(data: Dict[str, Any], current_user: CurrentUser, db: A
             academic_year=academic_year
         )
 
-        return {"message": "Saved"}
+        return {
+            "message": "Saved",
+            "version": int(db_snapshot.version or 1),
+            "updated_at": db_snapshot.updated_at.isoformat() if db_snapshot.updated_at else None,
+        }
     except HTTPException:
         raise
     except Exception as e:
@@ -965,10 +982,13 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
             or (get_form_family(current_user.school) if current_user.school else "standard")
         )
 
-        # Check submission eligibility (also catches resubmission after rejection)
-        sub_check = await db.execute(select(Declaration).where(
-            Declaration.faculty_email == current_user.email,
-            Declaration.academic_year == academic_year,
+        # Check submission eligibility with Pessimistic Row Lock (prevents double-submit races)
+        sub_check = await db.execute(apply_row_lock(
+            select(Declaration).where(
+                Declaration.faculty_email == current_user.email,
+                Declaration.academic_year == academic_year,
+            ),
+            db,
         ))
         existing_decl = sub_check.scalar_one_or_none()
         is_resubmission = existing_decl is not None and existing_decl.status in REJECTED_STATUSES
@@ -978,6 +998,19 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
                 status_code=403,
                 detail="Your appraisal is currently under review and cannot be resubmitted.",
             )
+
+        # Acquire row lock on existing snapshot and verify optional optimistic lock version
+        expected_version = data.get("expected_version") if "expected_version" in data else data.get("expectedVersion")
+        snap_lock_res = await db.execute(apply_row_lock(
+            select(AppraisalSnapshot).where(
+                AppraisalSnapshot.faculty_email == current_user.email,
+                AppraisalSnapshot.academic_year == academic_year,
+            ),
+            db,
+        ))
+        locked_snapshot = snap_lock_res.scalar_one_or_none()
+        if locked_snapshot is not None:
+            verify_optimistic_version(locked_snapshot.version, expected_version, resource_name="appraisal draft")
 
         # 0. Enforce Complete-Row Validation (§2.3)
         families = {form_family}
@@ -1136,21 +1169,29 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
                         storage_path=file_obj.get('publicId')
                     ))
 
-        # 4. Update Snapshot (Draft -> Latest)
-        result = await db.execute(select(AppraisalSnapshot).where(
-            AppraisalSnapshot.faculty_email == current_user.email,
-            AppraisalSnapshot.academic_year == academic_year
-        ))
-        db_snapshot = result.scalar_one_or_none()
+        # 4. Update Snapshot (Draft -> Latest) & bump optimistic lock version
+        db_snapshot = locked_snapshot
+        if db_snapshot is None:
+            result = await db.execute(select(AppraisalSnapshot).where(
+                AppraisalSnapshot.faculty_email == current_user.email,
+                AppraisalSnapshot.academic_year == academic_year
+            ))
+            db_snapshot = result.scalar_one_or_none()
         if db_snapshot:
             db_snapshot.payload = data
             flag_modified(db_snapshot, "payload")
+            bump_version(db_snapshot)
         else:
-            db.add(AppraisalSnapshot(
+            db_snapshot = AppraisalSnapshot(
                 faculty_email=current_user.email,
                 academic_year=academic_year,
-                payload=data
-            ))
+                payload=data,
+                version=1,
+            )
+            db.add(db_snapshot)
+
+        if existing_decl is not None:
+            bump_version(existing_decl)
 
         await db.commit()
 
@@ -1174,6 +1215,7 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
             "next_reviewer": next_reviewer,
             "next_reviewer_role": next_reviewer_role,
             "review_chain": review_chain,
+            "version": int(db_snapshot.version or 1),
         }
     except HTTPException:
         raise
