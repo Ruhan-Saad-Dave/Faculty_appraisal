@@ -336,5 +336,24 @@ class AnalyticsAccessPolicy(Base):
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class CustomAnalyticsWidget(Base):
+    """Saved PowerBI-lite custom graph definitions for the Analytics Portal."""
+    __tablename__ = "custom_analytics_widgets"
+
+    id = Column(String(64), primary_key=True)
+    title = Column(String(160), nullable=False)
+    description = Column(String(400), nullable=True)
+    spec = Column(JSONB, nullable=False, default=dict)
+    visibility = Column(String(30), nullable=False, default="shared")  # "shared" | "private"
+    layout_width = Column(String(20), nullable=False, default="half")  # "half" | "full"
+    sort_order = Column(Integer, nullable=False, default=0)
+    is_pinned = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(255), nullable=False)
+    created_by_role = Column(String(50), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+
 
 
