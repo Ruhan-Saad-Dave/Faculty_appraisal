@@ -64,6 +64,9 @@ ADMIN_TYPES = frozenset({
     "feedback_updated",
     "backup_restored",
     "report_exported",
+    "maintenance_started",
+    "maintenance_stopped",
+    "analytics_access_updated",
 })
 
 # Verbose non-critical events that can be paused when AUDIT_LOGGING=false

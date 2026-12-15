@@ -325,4 +325,16 @@ class MaintenanceAlert(Base):
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class AnalyticsAccessPolicy(Base):
+    """Super Admin configurable access & data-scope policy for the Analytics Portal."""
+    __tablename__ = "analytics_access_policies"
+
+    role = Column(String(50), primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False)
+    scope = Column(String(30), nullable=False, default="school")  # "all" | "division" | "school" | "department"
+    updated_by = Column(String(255), nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+
 

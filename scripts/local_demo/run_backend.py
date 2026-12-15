@@ -75,6 +75,26 @@ def ensure_seeded():
                     cols = {r[1] for r in (await conn.execute(_text(f'PRAGMA table_info("{tbl}")'))).fetchall()}
                     if cols and "version" not in cols:
                         await conn.execute(_text(f'ALTER TABLE "{tbl}" ADD COLUMN version INTEGER NOT NULL DEFAULT 1'))
+                # Seed default analytics_access_policies rows if table is empty
+                cnt = (await conn.execute(_text("SELECT COUNT(*) FROM analytics_access_policies"))).scalar() or 0
+                if cnt == 0:
+                    for role, en, sc in (
+                        ("super_admin", 1, "all"),
+                        ("admin", 1, "all"),
+                        ("hr", 1, "all"),
+                        ("vc", 0, "all"),
+                        ("registrar", 0, "all"),
+                        ("dean", 0, "division"),
+                        ("director", 0, "school"),
+                        ("hod", 0, "department"),
+                    ):
+                        await conn.execute(
+                            _text(
+                                "INSERT OR IGNORE INTO analytics_access_policies (role, enabled, scope, updated_by) "
+                                "VALUES (:r, :en, :sc, 'system_seed')"
+                            ),
+                            {"r": role, "en": en, "sc": sc},
+                        )
         asyncio.run(_sync_new_tables())
 
 
