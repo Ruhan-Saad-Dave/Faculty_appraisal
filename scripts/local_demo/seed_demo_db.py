@@ -206,7 +206,7 @@ def build_standard_form_payload(
             {
                 "course": f"CS{301 + seed_offset}",
                 "title": "Complete Course File with CO-PO Attainment & Rubrics",
-                "details": "Course Plan, Assessment Rubrics, Question Bank, CO-PO Mapping",
+                "details": "1.Available",
                 "max": 20,
                 **r_vals(cf_score),
             }
@@ -1095,7 +1095,7 @@ async def seed_all():
                 "partATotal": 50.0,
                 "partBTotal": 71.0,
                 "partCTotal": 18.0,
-                "partDTotal": 18.0,
+                "partDTotal": 0.0,
                 "grandTotal": 139.0,
                 "grandMax": 170.0,
             }
