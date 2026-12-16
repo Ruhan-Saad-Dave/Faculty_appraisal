@@ -149,3 +149,20 @@ We locally verified the full Dynamic Form Builder feature (zero calls to the liv
 - **67 / 67 automated tests passing** across `test_form_builder.py`, `test_dynamic_registrar_part.py`, `test_dynamic_workflow.py`, `test_matrix_tables.py`, `test_standard_compatibility.py`, `test_school_form_variants.py`, and the end-to-end multi-year test `test_dynamic_form_lifecycle.py`.
 - **Verified end-to-end:** Custom Part A table + Part B matrix + Registrar Part creation, school assignment, ETag/304 caching & cache invalidation, `2025-2026` legacy isolation alongside `2026-2027` custom submission, full `Director → Dean → Registrar Part D → VC` review chain, field key-lock protection (`400` on rename), additive field evolution, and form-family archiving with full historical data retention.
 - **Fixed during testing:** Updated `test_dynamic_registrar_part.py` to accept Pydantic `422` validation on non-dict `sections` and always clear `app.dependency_overrides` in a `finally` block so test overrides never leak across tests.
+
+---
+
+## 7. AI-Assisted Dynamic Form Drafting & Concurrency Safety
+
+### 7.1 Drafting Forms from Prompts or PDF / DOCX Rubrics
+In `pbas_admin` → **Dynamic Form → Form Builder**, click **AI Draft Form (Prompt / Doc)**:
+- Supports creating a **brand-new form** or **modifying the currently open form** via natural-language instructions and/or an uploaded `.pdf`, `.docx`, `.txt`, or `.md` rubric (<= 5 MB, magic-byte verified).
+- Powered by `POST /api/v1/admin/llm/draft-form` (`src/api/v1/llm.py` + `src/setup/llm_client.py` + `src/setup/document_extractor.py`).
+- **Human-in-the-loop safety:** AI drafts are **never** written directly to `form_section_definitions`. Clicking **Load Draft into Form Builder →** loads the validated structure into Step 2 (**Tables**) with locked `Faculty Score` columns (`maxMarks` pre-filled) so the Admin can inspect, preview, and explicitly save/publish.
+- Works offline in **Smart Local Draft Mode** (`LLM_ENABLED=false`) and switches automatically to a college LLM VM when configured (see [`LOCAL_LLM_AND_AI_INTEGRATION_GUIDE.md`](LOCAL_LLM_AND_AI_INTEGRATION_GUIDE.md)).
+
+### 7.2 Concurrent Schema Edit Protection (Optimistic Locking)
+Migration `043_optimistic_locking_versions.sql` added a `version` column to `form_section_definitions`. Concurrent edits with a stale `expected_version` return `HTTP 409 Conflict` instead of silently overwriting another admin's schema changes.
+
+### 7.3 Analytics Integration
+All dynamic forms are automatically reflected across `pbas_admin` (Overview, Faculty Marks, CSV/Excel Exports) and `Faculty_appraisal_Analytics` (**HR Executive Report**, dedicated **Dynamic Form Analytics** tab with 2-sheet Excel export, and the **Custom Analytics Dashboard** `dynamic_forms` dataset).

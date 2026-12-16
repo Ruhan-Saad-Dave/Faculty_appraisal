@@ -154,8 +154,29 @@ The following items are **intentionally excluded from Git**. Outgoing maintainer
 
 ---
 
-## 6. Further Reading
-- **[Dynamic Form Builder & Multi-Year Data Preservation Guide](DYNAMIC_FORM_BUILDER_GUIDE.md)** — How custom forms work across all 3 repos, annual form rollout playbook, and multi-year preservation gotchas.
-- **[Testing, Docker Deployment & Emergency Runbook](TESTING_AND_DEPLOYMENT_RUNBOOK.md)** — Exact commands for testing, building, deploying, backing up, and fixing outages.
+## 6. Recent Platform Modules Added (Migrations `042`–`045`)
+
+Future maintainers should be aware of these production-grade modules built across the 4 repositories:
+
+1. **Server-Side Audit Logging & Deleted-User Retention (`src/setup/activity_logger.py`):**
+   - All admin mutations, auth/security failures, and form submissions write structured rows to `activity_logs` (exportable as CSV from `pbas_admin`). Deleting a user preserves their historical logs and appraisal trail (`user_deleted` event).
+2. **Scheduled Server Maintenance Countdown Broadcast (`migrations/042_maintenance_alerts.sql`, `src/api/v1/maintenance.py`):**
+   - Admins trigger a countdown (default 10 minutes) from `pbas_admin` sidebar before stopping/updating servers. Online users in `Appraisal-form-2.0` see a top sliding marquee banner + OS desktop/side notification warning them to save work. At `00:00`, ONLY admins receive the *"Safe to Stop Server"* desktop popup/chime.
+3. **Optimistic & Pessimistic Concurrency Locking (`migrations/043_optimistic_locking_versions.sql`, `src/setup/locking.py`):**
+   - Prevents stale-tab overwrites across `appraisal_snapshots`, `declarations`, and `form_section_definitions` using PostgreSQL `SELECT ... FOR UPDATE` and `expected_version` (`HTTP 409 Conflict`). Tracked per-tab in `Appraisal-form-2.0/src/utils/snapshotVersionStore.js`.
+4. **Dynamic Analytics Portal Access Control & Keycloak SSO (`migrations/044_analytics_access_policies.sql`, `src/api/v1/analytics_access.py`):**
+   - Super Admin toggles which leadership/management roles can access `Faculty_appraisal_Analytics` and assigns data scopes (`all`, `division`, `school`, `department`) from `pbas_admin` → **Developer → Security**. `super_admin` is locked ON; `faculty` and `non_teaching_staff` are permanently blocked. Exposes `GET /api/v1/analytics-access/me` so future buttons in `Appraisal-form-2.0` need zero backend changes.
+5. **PowerBI-Lite Custom Analytics Dashboard (`migrations/045_custom_analytics_widgets.sql`):**
+   - Persists declarative, whitelisted chart widgets (`custom_analytics_widgets`) built in `Faculty_appraisal_Analytics` across 4 datasets and 6 chart types, strictly scoped to each viewer.
+6. **Pluggable Local LLM Service & AI Assistants (`src/setup/llm_client.py`, `src/setup/document_extractor.py`, `src/api/v1/llm.py`):**
+   - Powers **AI Dynamic Form Drafting (Prompt / PDF / DOCX)** in `pbas_admin` and **Zero-PII "Ask AI to Build a Chart"** in `Faculty_appraisal_Analytics`. Plugs into a future college LLM VM purely via `.env`.
+
+---
+
+## 7. Further Reading
+- **[Local LLM & AI Integration Guide](LOCAL_LLM_AND_AI_INTEGRATION_GUIDE.md)** — How to connect the college's internal LLM VM via `.env`, security/PII guardrails, and PDF/DOCX extraction limits.
+- **[Dynamic Form Builder & Multi-Year Data Preservation Guide](DYNAMIC_FORM_BUILDER_GUIDE.md)** — How custom forms work across all repos, AI form drafting, annual form rollout playbook, and multi-year preservation gotchas.
+- **[Testing, Docker Deployment & Emergency Runbook](TESTING_AND_DEPLOYMENT_RUNBOOK.md)** — Exact commands for testing, building, deploying (all 4 services), maintenance alerts, backing up, and fixing outages.
 - **[Security Postmortem & Engineering Guardrails](SECURITY_POSTMORTEM_AND_GUARDRAILS.md)** — Deep dive on every security invariant and how to test them.
+- **[Analytics Architecture & Features Guide](../../Faculty_appraisal_Analytics/Docs/ANALYTICS_ARCHITECTURE_AND_FEATURES.md)** — HR Executive Report, Custom Dashboard, RBAC scoping, and Keycloak SSO in `Faculty_appraisal_Analytics`.
 - **[Developer Architecture Guide](DEVELOPER_GUIDE.md)** & **[API Reference](frontend_api_reference.md)** — Detailed code and API documentation.

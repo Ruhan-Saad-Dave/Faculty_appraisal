@@ -155,6 +155,32 @@ sudo docker run -d \
 ```
 *(For Production `pbas_admin`, use `--name pbas_admin`, `--env-file /home/dypiu/pbas_admin/.env`, and `-p 127.0.0.1:8007:8080`.)*
 
+### 2.4 Analytics Portal (`Faculty_appraisal_Analytics`) — Build & Run
+Ensure `/home/dypiu/Faculty_appraisal_Analytics/.env` uses the **same `DATABASE_URL` and `JWT_SECRET_KEY`** as `faculty_appraisal_backend` (or `.env.test` for test) so `#token=` single-click launch from `pbas_admin` and live `analytics_access_policies` enforcement work seamlessly:
+
+```bash
+cd /home/dypiu/Faculty_appraisal_Analytics
+git pull origin main
+
+sudo docker build --no-cache -t faculty_appraisal_analytics:test .
+sudo docker rm -f faculty_appraisal_analytics_test
+sudo docker run -d \
+  --restart unless-stopped \
+  --name faculty_appraisal_analytics_test \
+  --add-host=host.docker.internal:host-gateway \
+  --env-file /home/dypiu/Faculty_appraisal_Analytics/.env.test \
+  -p 127.0.0.1:8082:8080 \
+  faculty_appraisal_analytics:test
+```
+*(In `pbas_admin/.env.test`, set `VITE_ANALYTICS_URL` to your test Analytics URL if served on a separate port; in production behind Nginx `/Analytics`, leave it blank to use `/Analytics`.)*
+
+### 2.5 Safe Production Restart Procedure (Using Scheduled Maintenance Broadcast)
+Before restarting production containers during working hours:
+1. Open `pbas_admin` → click **Maintenance Alert** in the sidebar → start a **10-minute** countdown (all online faculty immediately see the top scrolling banner + OS desktop/side popup advising them to save drafts).
+2. Wait until the countdown reaches **`00:00`** and your Admin panel triggers the **"Safe to Stop Server"** notification.
+3. Run your PostgreSQL backup, apply any new idempotent migrations (`042_maintenance_alerts.sql`, `043_optimistic_locking_versions.sql`, `044_analytics_access_policies.sql`, `045_custom_analytics_widgets.sql`), and restart the container.
+4. Click **Cancel / Clear Maintenance** once verified healthy.
+
 ---
 
 ## 3. Post-Deploy Verification (Run After Every Backend Deploy!)
