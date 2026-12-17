@@ -14,6 +14,7 @@ Populates:
 
 Re-run anytime to cleanly reset the demo database to its fresh initial state.
 """
+import argparse
 import asyncio
 import os
 import sys
@@ -21,27 +22,52 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import urlparse
 
 DEMO_DIR = Path(__file__).resolve().parent
 BACKEND_DIR = DEMO_DIR.parents[1]
 DB_PATH = (DEMO_DIR / "demo.db").resolve()
 UPLOADS_DIR = (DEMO_DIR / "uploads").resolve()
 
-# Remove existing demo DB for clean deterministic reset
-if DB_PATH.exists():
-    DB_PATH.unlink()
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+USE_ENV_DB = "--use-env-db" in sys.argv
 
-os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
-os.environ["ENVIRONMENT"] = "development"
-os.environ["USE_LOCAL_AUTH"] = "true"
-os.environ["TWO_FACTOR_AUTH"] = "false"
-os.environ["MFA_ENABLED"] = "false"
-os.environ["JWT_SECRET_KEY"] = "local-demo-jwt-secret-key-not-for-production-2026"
-os.environ["USE_LOCAL_STORAGE"] = "true"
-os.environ["LOCAL_STORAGE_DIR"] = str(UPLOADS_DIR)
-os.environ["APP_URL"] = "http://localhost:8000"
-os.environ["SKIP_AUTO_MIGRATIONS"] = "true"
+if USE_ENV_DB:
+    if "--yes" not in sys.argv:
+        print("ERROR: Refusing to reset target DB without explicit --yes flag.")
+        sys.exit(1)
+    target_url = (os.getenv("DATABASE_URL") or "").strip()
+    if not target_url:
+        print("ERROR: DATABASE_URL is not set in the environment.")
+        sys.exit(1)
+    # Hard safety guardrail: NEVER allow wiping a production database!
+    db_name = (urlparse(target_url).path or "").lstrip("/").lower()
+    if "test" not in db_name and "demo" not in db_name:
+        print(
+            f"SAFETY BLOCK: Target database '{db_name}' does not contain 'test' or 'demo'. "
+            "Refusing to seed synthetic demo data into a non-test database!"
+        )
+        sys.exit(1)
+    if target_url.startswith("postgresql://"):
+        os.environ["DATABASE_URL"] = target_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    UPLOADS_DIR = Path(os.getenv("LOCAL_STORAGE_DIR") or "/app/uploads_test").resolve()
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    os.environ["SKIP_AUTO_MIGRATIONS"] = "true"
+else:
+    # Remove existing local SQLite demo DB for clean deterministic reset
+    if DB_PATH.exists():
+        DB_PATH.unlink()
+    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{DB_PATH.as_posix()}"
+    os.environ["ENVIRONMENT"] = "development"
+    os.environ["USE_LOCAL_AUTH"] = "true"
+    os.environ["TWO_FACTOR_AUTH"] = "false"
+    os.environ["MFA_ENABLED"] = "false"
+    os.environ["JWT_SECRET_KEY"] = "local-demo-jwt-secret-key-not-for-production-2026"
+    os.environ["USE_LOCAL_STORAGE"] = "true"
+    os.environ["LOCAL_STORAGE_DIR"] = str(UPLOADS_DIR)
+    os.environ["APP_URL"] = "http://localhost:8000"
+    os.environ["SKIP_AUTO_MIGRATIONS"] = "true"
 
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.dialects.postgresql import JSONB
@@ -52,8 +78,12 @@ def _compile_jsonb_sqlite(type_, compiler, **kw):
 
 sys.path.insert(0, str(BACKEND_DIR))
 
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    _HAS_REPORTLAB = True
+except ImportError:
+    _HAS_REPORTLAB = False
 
 import src.models
 from src.setup.database import Base, engine, AsyncSessionLocal
@@ -75,6 +105,7 @@ from src.models.core import (
     RoleAssignment,
     FormSectionDefinition,
     CustomSectionRow,
+    AnalyticsAccessPolicy,
 )
 from src.models.non_teaching import (
     NonTeachingAppraisal,
@@ -96,21 +127,56 @@ CURR_YEAR = "2026-2027"
 NOW = datetime.now(timezone.utc)
 
 
+def _write_minimal_pdf(full_path: Path, title: str, subtitle: str) -> None:
+    """Fallback dependency-free valid PDF writer (used inside Docker where reportlab is not installed)."""
+    safe_t = (title or "Demo Proof").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")[:80]
+    safe_s = (subtitle or "Synthetic placeholder").replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")[:90]
+    stream = (
+        f"BT /F1 14 Tf 50 760 Td (DYPIU PBAS - Synthetic Demo Proof) Tj "
+        f"0 -26 Td /F1 12 Tf ({safe_t}) Tj "
+        f"0 -20 Td /F1 10 Tf ({safe_s}) Tj "
+        f"0 -24 Td (Generated strictly for testing/demo - contains zero real user data.) Tj ET"
+    ).encode("latin-1", errors="replace")
+    objs = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n",
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii") + stream + b"\nendstream endobj\n",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer << /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    full_path.write_bytes(bytes(out))
+
+
 def create_dummy_pdf(rel_path: str, title: str, subtitle: str) -> str:
-    """Generates a tiny valid PDF proof document under scripts/local_demo/uploads/."""
+    """Generates a tiny valid PDF proof document under UPLOADS_DIR."""
     full_path = UPLOADS_DIR / rel_path
     full_path.parent.mkdir(parents=True, exist_ok=True)
-    c = canvas.Canvas(str(full_path), pagesize=A4)
-    c.setFont("Helvetica-Bold", 16)
-    c.drawString(72, 760, "DYPIU PBAS — Sample Supporting Proof (Demo)")
-    c.setFont("Helvetica-Bold", 13)
-    c.drawString(72, 720, title)
-    c.setFont("Helvetica", 11)
-    c.drawString(72, 695, subtitle)
-    c.setFont("Helvetica-Oblique", 10)
-    c.drawString(72, 650, "Synthetic placeholder document generated strictly for localhost demonstration.")
-    c.drawString(72, 635, "Contains no real faculty, institutional, or personal information.")
-    c.save()
+    if _HAS_REPORTLAB:
+        c = canvas.Canvas(str(full_path), pagesize=A4)
+        c.setFont("Helvetica-Bold", 16)
+        c.drawString(72, 760, "DYPIU PBAS — Sample Supporting Proof (Demo)")
+        c.setFont("Helvetica-Bold", 13)
+        c.drawString(72, 720, title)
+        c.setFont("Helvetica", 11)
+        c.drawString(72, 695, subtitle)
+        c.setFont("Helvetica-Oblique", 10)
+        c.drawString(72, 650, "Synthetic placeholder document generated strictly for testing/demonstration.")
+        c.drawString(72, 635, "Contains no real faculty, institutional, or personal information.")
+        c.save()
+    else:
+        _write_minimal_pdf(full_path, title, subtitle)
     return f"/api/v1/upload/view/{rel_path.replace(os.sep, '/')}"
 
 
@@ -473,8 +539,10 @@ def build_nt_payload(profile: dict, year: str, self_total: float, ro_total: floa
 
 
 async def seed_all():
-    # 1. Create all 56 ORM tables
+    # 1. Create all ORM tables (when targeting an env test DB, drop & recreate cleanly)
     async with engine.begin() as conn:
+        if USE_ENV_DB:
+            await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
 
     # 2. Generate sample dummy PDF proofs
@@ -1292,10 +1360,30 @@ async def seed_all():
             ),
         ])
 
+        # 10. Seed default AnalyticsAccessPolicy rows
+        for p_role, p_en, p_scope in [
+            ("super_admin", True, "all"),
+            ("admin", True, "all"),
+            ("hr", True, "all"),
+            ("vc", False, "all"),
+            ("registrar", False, "all"),
+            ("dean", False, "division"),
+            ("director", False, "school"),
+            ("hod", False, "department"),
+        ]:
+            db.add(AnalyticsAccessPolicy(
+                role=p_role,
+                enabled=p_en,
+                scope=p_scope,
+                updated_by="system_seed",
+                updated_at=NOW,
+            ))
+
         await db.commit()
 
+    target_display = urlparse(os.environ["DATABASE_URL"]).path.lstrip("/") if USE_ENV_DB else str(DB_PATH)
     print("=" * 68)
-    print(f"SUCCESS: Seeded localhost demo DB -> {DB_PATH}")
+    print(f"SUCCESS: Seeded synthetic demo DB -> {target_display}")
     print(f"  - Schools:        10 (SoCSEA, SoBB [Dynamic Form], SoEMR, SoD, SoMCS, CISR, etc.)")
     print(f"  - Academic Years: {PAST_YEAR} (Closed/Finalized) & {CURR_YEAR} (Open/Live)")
     print(f"  - Dynamic Form:   custom_sobb_2026 (4 custom sections: Table, Matrix, Registrar Part)")
