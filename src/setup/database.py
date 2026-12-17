@@ -209,6 +209,18 @@ async def run_auto_migrations():
                 logger.warning(f"Note on direct ensure form_section_definitions columns: {fsd_col_err}")
                 await session.rollback()
 
+            # Direct ensure for optimistic locking version columns (Migration 043 safety net)
+            for _tbl in ("appraisal_snapshots", "declarations", "form_section_definitions"):
+                try:
+                    await session.execute(text(
+                        f"ALTER TABLE IF EXISTS public.{_tbl} "
+                        f"ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1"
+                    ))
+                    await session.commit()
+                except Exception as ver_col_err:
+                    logger.warning(f"Note on direct ensure {_tbl}.version column: {ver_col_err}")
+                    await session.rollback()
+
             # 1. Create migrations tracking table
             await session.execute(text("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (

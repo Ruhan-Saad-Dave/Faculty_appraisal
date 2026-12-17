@@ -30,8 +30,9 @@ README.md
 .python-version
 output.txt
 
-# Local uploads and database backups
+# Local uploads and database backups (keep SQL migrations!)
 uploads/
 db_backup.sql
 *.sql
+!migrations/*.sql
 *.zip
