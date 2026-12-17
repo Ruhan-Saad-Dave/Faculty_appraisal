@@ -752,8 +752,8 @@ class E2ERunner:
         def chk_db_health():
             st, _, raw = self.request(f"{self.analytics_url}/api/v1/analytics/research/health", token=sa_tok)
             d = self.parse_json(raw) or {}
-            if st == 200 and d.get("status") == "healthy":
-                return "PASS", "Analytics PostgreSQL connection healthy"
+            if st == 200 and d.get("status") in ("ok", "healthy") and d.get("database") == "connected":
+                return "PASS", f"status={d.get('status')}, database={d.get('database')}, cache={d.get('cache')}"
             return "FAIL", f"HTTP {st}: {json.dumps(d)[:260]}"
 
         def chk_auth_me():
@@ -854,6 +854,46 @@ class E2ERunner:
                 return "PASS", f"AI drafted chart_type={spec.get('chart_type')}, dataset={spec.get('dataset')}, group_by={spec.get('group_by')}"
             return "FAIL", f"llm-status={st0}, ai-draft-chart={st1} {raw1[:160]!r}"
 
+        def chk_director_dynamic_scoping_and_anti_idor():
+            dir_tok = self.tokens.get("director.socsea@demo.dypiu.ac.in")
+            if not sa_tok or not dir_tok:
+                return "SKIP", "Missing super_admin or director token"
+            st_g, _, raw_g = self.request(f"{self.api_base}/admin/analytics-access", token=sa_tok)
+            orig_dir = next((p for p in (self.parse_json(raw_g) or {}).get("policies", []) if p.get("role") == "director"), {"enabled": False, "scope": "school"})
+            try:
+                # Enable Director (Own School Only)
+                self.request(
+                    f"{self.api_base}/admin/analytics-access",
+                    method="PUT",
+                    json_body={"policies": [{"role": "director", "enabled": True, "scope": "school"}]},
+                    token=sa_tok,
+                )
+                # 1) Director loads own school report cleanly
+                st_ok, _, raw_ok = self.request(f"{self.analytics_url}/api/v1/analytics/hr/executive-report", token=dir_tok)
+                if st_ok != 200:
+                    return "FAIL", f"Director executive-report HTTP {st_ok}: {raw_ok[:160]!r}"
+                rep = self.parse_json(raw_ok) or {}
+                schools_seen = {r.get("school") for r in rep.get("teaching_scoreboard", []) if r.get("school")}
+                nt_count = len(rep.get("non_teaching_scoreboard", []))
+                if schools_seen and schools_seen != {"SoCSEA"}:
+                    return "FAIL", f"Scope leak! Director SoCSEA saw schools={schools_seen}"
+                if nt_count > 0:
+                    return "FAIL", f"Scope leak! School-scoped Director saw {nt_count} non-teaching rows"
+
+                # 2) Cross-school filter & cross-school dossier MUST return 403 (Anti-IDOR)
+                st_f, _, _ = self.request(f"{self.analytics_url}/api/v1/analytics/hr/executive-report?school=SoD", token=dir_tok)
+                st_d, _, _ = self.request(f"{self.analytics_url}/api/v1/analytics/hr/dossier?email=faculty.sod1@demo.dypiu.ac.in", token=dir_tok)
+                if st_f != 403 or st_d != 403:
+                    return "FAIL", f"Anti-IDOR failed: school=SoD->{st_f}, dossier SoD->{st_d} (expected 403)"
+                return "PASS", f"Director scoped strictly to SoCSEA ({len(rep.get('teaching_scoreboard', []))} rows, 0 NT); cross-school filter & dossier blocked (403)"
+            finally:
+                self.request(
+                    f"{self.api_base}/admin/analytics-access",
+                    method="PUT",
+                    json_body={"policies": [{"role": "director", "enabled": bool(orig_dir.get("enabled")), "scope": orig_dir.get("scope", "school")}]},
+                    token=sa_tok,
+                )
+
         self.check(s, "Analytics PostgreSQL database connectivity", chk_db_health)
         self.check(s, "Analytics /auth/me DB-backed identity resolution", chk_auth_me)
         self.check(s, "Faculty permanently blocked from Analytics (403)", chk_faculty_blocked_analytics)
@@ -863,6 +903,7 @@ class E2ERunner:
         self.check(s, "HR Executive Report CSV & Excel (.xlsx) exports", chk_exports)
         self.check(s, "Custom Analytics Dashboard (metadata + preview + widget CRUD)", chk_custom_dashboard_crud)
         self.check(s, "Pluggable Local LLM AI Chart Prompt (Zero-PII)", chk_ai_chart_prompt)
+        self.check(s, "Director dynamic school scoping & cross-school Anti-IDOR (403)", chk_director_dynamic_scoping_and_anti_idor)
 
     def run_all(self) -> int:
         print(f"Running PBAS Automated E2E Suite against {self.host}")
