@@ -32,6 +32,8 @@ output.txt
 
 # Local uploads and database backups (keep SQL migrations!)
 uploads/
+uploads_test/
+uploads*/
 db_backup.sql
 *.sql
 !migrations/*.sql
