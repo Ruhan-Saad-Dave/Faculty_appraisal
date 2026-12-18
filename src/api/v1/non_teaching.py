@@ -4,7 +4,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
-from src.setup.locking import apply_row_lock
+from src.setup.locking import apply_row_lock, bump_version, verify_optimistic_version
 from src.models.non_teaching import (
     NonTeachingAppraisal,
     NTWorkflowTemplate, NTWorkflowTemplateStep, NTWorkflowAssignment,
@@ -308,6 +308,7 @@ async def get_non_teaching_subordinates(
             "department":     profile.department,
             "appraisalRole":  profile.appraisal_role,
             "status":         appr.status,
+            "version":        int(appr.version or 1),
             "submittedOn":    appr.submitted_at.date() if appr.submitted_at else None,
             "selfTotal":      appr.self_total,
             "roTotal":        appr.ro_total or 0,
@@ -355,10 +356,36 @@ async def review_non_teaching(email: str, data: Dict[str, Any], current_user: Cu
     if not appr:
         raise HTTPException(status_code=404, detail="Appraisal not found")
 
+    # Optimistic Locking: reject stale browser tabs holding an older appraisal version
+    expected_version = (
+        data.get("expected_version")
+        if "expected_version" in data
+        else data.get("expectedVersion")
+    )
+    verify_optimistic_version(appr.version, expected_version, resource_name="non-teaching appraisal")
+
+    is_rejection = (
+        str(data.get("decision") or "").strip().lower() == "rejected"
+        or str(data.get("action") or "").strip().lower() == "reject"
+        or data.get("rejected") is True
+        or data.get("is_rejected") is True
+    )
+    current_status_low = (appr.status or "").strip().lower()
+    if "reject" in current_status_low:
+        raise HTTPException(
+            status_code=409,
+            detail="This non-teaching appraisal has already been rejected and is awaiting resubmission.",
+        )
+
     role_config = {
         "reporting_officer": ("ro_total", "Reporting Officer Reviewed", "ro_reviewed_at"),
         "registrar":         ("registrar_total", "Registrar Reviewed",  "registrar_reviewed_at"),
         "vc":                ("vc_total",        "VC Approved",          "vc_reviewed_at"),
+    }
+    role_display = {
+        "reporting_officer": "Reporting Officer",
+        "registrar": "Registrar",
+        "vc": "VC",
     }
 
     requested_role = (data.get('reviewer_role') or data.get('role') or '').strip().lower()
@@ -388,46 +415,93 @@ async def review_non_teaching(email: str, data: Dict[str, Any], current_user: Cu
             detail="This Reporting Officer reports directly to the VC. Registrar review does not apply."
         )
 
-    appr.status = next_status
-    setattr(appr, time_field, datetime.utcnow())
-
-    if 'payload' in data:
-        appr.payload = data['payload']
-        flag_modified(appr, 'payload')
-    if 'total_score' in data:
-        setattr(appr, field, data['total_score'])
-
-    if data.get('payload'):
-        await crud.update_reviewer_marks(db, email, academic_year, data['payload'], primary_role)
-
-    # Advance workflow instance
-    inst_res = await db.execute(
-        select(NTWorkflowInstance)
-        .options(selectinload(NTWorkflowInstance.instance_steps))
-        .where(NTWorkflowInstance.staff_email == email, NTWorkflowInstance.academic_year == academic_year)
-    )
-    instance = inst_res.scalar_one_or_none()
-    if instance:
-        for istep in instance.instance_steps:
-            if istep.step_no == instance.current_step:
-                istep.status = "APPROVED"
-                istep.reviewer_email = current_user.email
-                istep.reviewed_at = datetime.utcnow()
-                if 'total_score' in data:
-                    istep.score = data['total_score']
-                break
-
-        waiting = sorted(
-            [s for s in instance.instance_steps if s.status == "WAITING"],
-            key=lambda s: s.step_no,
+    # Forward-only FSM guard: prevent stale tabs from regressing status or rejecting after progression
+    if primary_role == "reporting_officer" and appr.status in ("Registrar Reviewed", "VC Approved"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot modify this appraisal because a higher authority has already reviewed it (current status: '{appr.status}').",
         )
-        if waiting:
-            waiting[0].status = "PENDING"
-            instance.current_step = waiting[0].step_no
-        else:
-            instance.current_step = None
-            instance.status = "COMPLETED"
-        instance.updated_at = datetime.utcnow()
+    if primary_role == "registrar" and appr.status == "VC Approved":
+        raise HTTPException(
+            status_code=409,
+            detail="Cannot modify this appraisal because it has already been finalized by the VC.",
+        )
+
+    previous_status = appr.status
+    if is_rejection:
+        rejection_remarks = (data.get("remarks") or data.get("rejection_reason") or "").strip()
+        if not rejection_remarks:
+            raise HTTPException(status_code=422, detail="Remarks are mandatory when rejecting an appraisal.")
+        if primary_role == "reporting_officer" and appr.status == "Reporting Officer Reviewed":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reject because Reporting Officer already approved and forwarded this appraisal.",
+            )
+        if primary_role == "registrar" and appr.status == "Registrar Reviewed":
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot reject because Registrar already approved and forwarded this appraisal.",
+            )
+        next_status = f"{role_display.get(primary_role, primary_role.title())} Rejected"
+        appr.status = next_status
+        if "payload" in data:
+            appr.payload = data["payload"]
+            flag_modified(appr, "payload")
+        bump_version(appr)
+
+        inst_res = await db.execute(
+            select(NTWorkflowInstance)
+            .options(selectinload(NTWorkflowInstance.instance_steps))
+            .where(NTWorkflowInstance.staff_email == email, NTWorkflowInstance.academic_year == academic_year)
+        )
+        instance = inst_res.scalar_one_or_none()
+        if instance:
+            instance.status = "REJECTED"
+            instance.updated_at = datetime.utcnow()
+    else:
+        appr.status = next_status
+        setattr(appr, time_field, datetime.utcnow())
+
+        if 'payload' in data:
+            appr.payload = data['payload']
+            flag_modified(appr, 'payload')
+        if 'total_score' in data:
+            setattr(appr, field, data['total_score'])
+
+        if data.get('payload'):
+            await crud.update_reviewer_marks(db, email, academic_year, data['payload'], primary_role)
+
+        bump_version(appr)
+
+        # Advance workflow instance only when transitioning into next_status for the first time
+        if previous_status != next_status:
+            inst_res = await db.execute(
+                select(NTWorkflowInstance)
+                .options(selectinload(NTWorkflowInstance.instance_steps))
+                .where(NTWorkflowInstance.staff_email == email, NTWorkflowInstance.academic_year == academic_year)
+            )
+            instance = inst_res.scalar_one_or_none()
+            if instance:
+                for istep in instance.instance_steps:
+                    if istep.step_no == instance.current_step:
+                        istep.status = "APPROVED"
+                        istep.reviewer_email = current_user.email
+                        istep.reviewed_at = datetime.utcnow()
+                        if 'total_score' in data:
+                            istep.score = data['total_score']
+                        break
+
+                waiting = sorted(
+                    [s for s in instance.instance_steps if s.status == "WAITING"],
+                    key=lambda s: s.step_no,
+                )
+                if waiting:
+                    waiting[0].status = "PENDING"
+                    instance.current_step = waiting[0].step_no
+                else:
+                    instance.current_step = None
+                    instance.status = "COMPLETED"
+                instance.updated_at = datetime.utcnow()
 
     await db.commit()
     await db.refresh(appr)

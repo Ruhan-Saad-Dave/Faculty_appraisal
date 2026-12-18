@@ -20,6 +20,7 @@ class NonTeachingAppraisal(Base):
     ro_reviewed_at = Column(DateTime(timezone=True))
     registrar_reviewed_at = Column(DateTime(timezone=True))
     vc_reviewed_at = Column(DateTime(timezone=True))
+    version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 

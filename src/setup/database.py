@@ -209,8 +209,8 @@ async def run_auto_migrations():
                 logger.warning(f"Note on direct ensure form_section_definitions columns: {fsd_col_err}")
                 await session.rollback()
 
-            # Direct ensure for optimistic locking version columns (Migration 043 safety net)
-            for _tbl in ("appraisal_snapshots", "declarations", "form_section_definitions"):
+            # Direct ensure for optimistic locking version columns (Migrations 043 & 046 safety net)
+            for _tbl in ("appraisal_snapshots", "declarations", "form_section_definitions", "non_teaching_appraisals"):
                 try:
                     await session.execute(text(
                         f"ALTER TABLE IF EXISTS public.{_tbl} "

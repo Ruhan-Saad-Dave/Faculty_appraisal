@@ -198,7 +198,7 @@ python scripts/test_server_e2e.py --host http://<VM_PUBLIC_IP>
 Before restarting production containers during working hours:
 1. Open `pbas_admin` → click **Maintenance Alert** in the sidebar → start a **10-minute** countdown (all online faculty immediately see the top scrolling banner + OS desktop/side popup advising them to save drafts).
 2. Wait until the countdown reaches **`00:00`** and your Admin panel triggers the **"Safe to Stop Server"** notification.
-3. Run your PostgreSQL backup, apply any new idempotent migrations (`042_maintenance_alerts.sql`, `043_optimistic_locking_versions.sql`, `044_analytics_access_policies.sql`, `045_custom_analytics_widgets.sql`), and restart the container.
+3. Run your PostgreSQL backup, apply any new idempotent migrations (`042_maintenance_alerts.sql`, `043_optimistic_locking_versions.sql`, `044_analytics_access_policies.sql`, `045_custom_analytics_widgets.sql`, `046_nt_optimistic_locking_version.sql`), and restart the container.
 4. Click **Cancel / Clear Maintenance** once verified healthy.
 
 ---

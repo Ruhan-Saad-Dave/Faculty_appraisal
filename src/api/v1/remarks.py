@@ -6,7 +6,7 @@ from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser, NON_ENGINEERING_SCHOOLS, normalize_school
 from src.models.core import AppraisalReview, Declaration, FacultyProfile, ReviewerSnapshot, AppraisalSnapshot
 from src.setup.activity_logger import log_activity
-from src.setup.locking import apply_row_lock, bump_version
+from src.setup.locking import apply_row_lock, bump_version, verify_optimistic_version
 from src.crud.core import create_or_update_review
 from src.schema.core import AppraisalReviewBase
 from typing import Dict, Any, Optional
@@ -625,6 +625,15 @@ async def handle_review(
     ))
     decl = decl_res.scalar_one_or_none()
 
+    # Optimistic Locking: reject stale browser tabs holding an older Declaration version
+    expected_version = (
+        data.get("expected_version")
+        if "expected_version" in data
+        else (data.get("expectedVersion") if "expectedVersion" in data else data.get("declaration_version"))
+    )
+    if decl is not None:
+        verify_optimistic_version(decl.version, expected_version, resource_name="appraisal review")
+
     if role == "vc" and decl and decl.part_d_status != "released" and not _is_rejection_request(data):
         raise HTTPException(
             status_code=409,
@@ -706,6 +715,37 @@ async def handle_review(
                 raise HTTPException(
                     status_code=400,
                     detail=f"Cannot submit review. Previous review from {req_role.upper()} is missing.",
+                )
+
+        # Forward-only FSM guard: never allow a lower authority to regress workflow status
+        # or overwrite scores after a higher authority in the chain has already acted.
+        downstream_roles = review_chain[current_index + 1:]
+        acted_downstream = next((dr for dr in downstream_roles if dr in existing_reviews), None)
+        if acted_downstream:
+            downstream_display = _ROLE_DISPLAY.get(acted_downstream, acted_downstream.replace("_", " ").title())
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot update this review because {downstream_display} has already reviewed "
+                    f"this appraisal (current status: '{decl.status if decl else 'Reviewed'}')."
+                ),
+            )
+        if decl and decl.status:
+            _status_stage_map = {
+                "Pending HOD Review": "hod",
+                "Pending Center Head Review": "center_head",
+                "Pending Director Review": "director",
+                "Pending Dean Review": "dean",
+                "Pending VC Review": "vc",
+            }
+            active_stage_role = _status_stage_map.get(normalize_status(decl.status))
+            if active_stage_role in review_chain and review_chain.index(active_stage_role) > current_index + 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Cannot update this review because the appraisal has already progressed "
+                        f"to '{decl.status}'. Please refresh the page."
+                    ),
                 )
 
         # ── Max Score Validation ────────────────────────────────────────────
@@ -792,6 +832,7 @@ async def handle_review(
                 decl.status = "Reviewed"
                 next_reviewer = None
                 next_reviewer_role = None
+        bump_version(decl)
 
     # Draft is now superseded by the final review — clean it up
     await db.execute(
@@ -827,6 +868,7 @@ async def handle_review(
         "decision": "rejected" if is_rejection else "approved",
         "next_reviewer": next_reviewer,
         "next_reviewer_role": next_reviewer_role,
+        "declaration_version": int(decl.version or 1) if decl else None,
     }
     if is_rejection:
         response["rejected_by"] = role

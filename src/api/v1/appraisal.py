@@ -1119,6 +1119,7 @@ async def submit_appraisal(data: Dict[str, Any], current_user: CurrentUser, db: 
             existing_decl.part_d_status     = initial_part_d_status
             existing_decl.submission_attempt = existing_decl.submission_attempt + 1
             existing_decl.submitted_at      = datetime.utcnow()
+            bump_version(existing_decl)
             # Reviewer drafts are now stale — clear them so reviewers start fresh
             await db.execute(
                 delete(ReviewerSnapshot).where(
