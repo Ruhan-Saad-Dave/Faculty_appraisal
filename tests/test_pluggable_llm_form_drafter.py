@@ -67,9 +67,11 @@ async def test_llm_form_drafter_security_docx_and_live_retry(tmp_path, monkeypat
     orig_session_local = al.AsyncSessionLocal
     al.AsyncSessionLocal = TestSession
 
-    # Start in standby mode
+    # Start in default production-safe offline state (LLM disabled, no local fallback)
     monkeypatch.setenv("LLM_ENABLED", "false")
     monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("LLM_ALLOW_LOCAL_FALLBACK", raising=False)
+    llm_mod.reset_llm_probe_cache()
 
     try:
         async with TestSession() as s:
@@ -88,13 +90,30 @@ async def test_llm_form_drafter_security_docx_and_live_retry(tmp_path, monkeypat
             assert (await ac.get("/api/v1/admin/llm/status", headers=fac_hdr)).status_code == 403
             assert (await ac.post("/api/v1/admin/llm/draft-form", headers=fac_hdr, data={"prompt": "test"})).status_code == 403
 
-            # 2. Admin status check (standby, zero secrets)
+            # 2. Default offline safety gate: status reports available=False, draft-form blocked with HTTP 503
             st = await ac.get("/api/v1/admin/llm/status", headers=adm_hdr)
             assert st.status_code == 200
-            assert st.json()["configured"] is False
-            assert "api_key" not in st.json()
+            st_body = st.json()
+            assert st_body["configured"] is False
+            assert st_body["available"] is False
+            assert "not available" in (st_body.get("reason") or "").lower()
+            assert "api_key" not in st_body
 
-            # 3. Prompt-based drafting (School of Law 120 marks)
+            r_blocked = await ac.post(
+                "/api/v1/admin/llm/draft-form",
+                headers=adm_hdr,
+                data={"prompt": "Create a School of Law form"},
+            )
+            assert r_blocked.status_code == 503, r_blocked.text
+            assert "not available" in r_blocked.text.lower()
+
+            # 3. Opt-in Local Dev Fallback mode (LLM_ALLOW_LOCAL_FALLBACK=true) -> heuristic parser works
+            monkeypatch.setenv("LLM_ALLOW_LOCAL_FALLBACK", "true")
+            st_fb = await ac.get("/api/v1/admin/llm/status", headers=adm_hdr)
+            assert st_fb.status_code == 200
+            assert st_fb.json()["available"] is True
+
+            # Prompt-based drafting (School of Law 120 marks)
             r_prompt = await ac.post(
                 "/api/v1/admin/llm/draft-form",
                 headers=adm_hdr,
@@ -156,11 +175,43 @@ async def test_llm_form_drafter_security_docx_and_live_retry(tmp_path, monkeypat
             )
             assert r_spoof_docx.status_code == 400
 
-            # 6. Simulated Live OpenAI-compatible LLM VM + automatic validation repair retry
+            # 6. Simulated Live OpenAI-compatible LLM VM:
+            #    6a. When VM is unreachable -> status available=False, draft-form returns 503
+            monkeypatch.delenv("LLM_ALLOW_LOCAL_FALLBACK", raising=False)
             monkeypatch.setenv("LLM_ENABLED", "true")
             monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
             monkeypatch.setenv("LLM_BASE_URL", "http://10.99.0.10:11434/v1")
             monkeypatch.setenv("LLM_MODEL", "qwen2.5:14b")
+            llm_mod.reset_llm_probe_cache()
+
+            probe_state = {"online": False}
+
+            async def _fake_probe(cfg):
+                return (True, None) if probe_state["online"] else (False, "ConnectError")
+
+            monkeypatch.setattr(llm_mod, "probe_llm_endpoint", _fake_probe)
+
+            st_down = await ac.get("/api/v1/admin/llm/status?force=true", headers=adm_hdr)
+            assert st_down.status_code == 200
+            assert st_down.json()["configured"] is True
+            assert st_down.json()["available"] is False
+            assert st_down.json()["reachable"] is False
+
+            r_down = await ac.post(
+                "/api/v1/admin/llm/draft-form",
+                headers=adm_hdr,
+                data={"prompt": "Build a law school teaching rubric"},
+            )
+            assert r_down.status_code == 503
+
+            #    6b. LLM VM comes back online -> status flips to available=True & repair retry succeeds
+            probe_state["online"] = True
+            llm_mod.reset_llm_probe_cache()
+
+            st_up = await ac.get("/api/v1/admin/llm/status?force=true", headers=adm_hdr)
+            assert st_up.status_code == 200
+            assert st_up.json()["available"] is True
+            assert st_up.json()["reachable"] is True
 
             attempts = {"n": 0}
 
@@ -208,6 +259,7 @@ async def test_llm_form_drafter_security_docx_and_live_retry(tmp_path, monkeypat
             assert r_live.json()["draft"]["form_name"] == "LLM Law Form"
             assert r_live.json()["summary"]["total_marks"] == 60
     finally:
+        llm_mod.reset_llm_probe_cache()
         al.AsyncSessionLocal = orig_session_local
         app.dependency_overrides.clear()
         await engine.dispose()

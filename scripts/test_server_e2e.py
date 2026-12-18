@@ -728,6 +728,10 @@ class E2ERunner:
                 files=[("file", "law_rubric.txt", "text/plain", rubric)],
                 token=sa_tok,
             )
+            if not d0.get("available"):
+                if st1 == 503 and b"not available" in raw1.lower():
+                    return "PASS", f"LLM offline ({d0.get('mode_label')}); safety gate blocked draft-form with HTTP 503"
+                return "FAIL", f"LLM reported available=False but draft-form returned HTTP {st1}: {raw1[:160]!r}"
             if st1 != 200:
                 return "FAIL", f"POST /admin/llm/draft-form HTTP {st1}: {raw1[:200]!r}"
             d1 = self.parse_json(raw1) or {}
@@ -842,13 +846,20 @@ class E2ERunner:
 
         def chk_ai_chart_prompt():
             st0, _, raw0 = self.request(f"{self.analytics_url}/api/v1/analytics/custom/llm-status", token=sa_tok)
+            if st0 != 200:
+                return "FAIL", f"llm-status={st0}: {raw0[:140]!r}"
+            d0 = self.parse_json(raw0) or {}
             st1, _, raw1 = self.request(
                 f"{self.analytics_url}/api/v1/analytics/custom/ai-draft-chart",
                 method="POST",
                 json_body={"prompt": "Compare average final score percentage by school as a bar chart"},
                 token=sa_tok,
             )
-            if st0 == 200 and st1 == 200:
+            if not d0.get("available"):
+                if st1 == 503 and b"not available" in raw1.lower():
+                    return "PASS", f"LLM offline ({d0.get('mode_label')}); safety gate blocked ai-draft-chart with HTTP 503"
+                return "FAIL", f"LLM reported available=False but ai-draft-chart returned HTTP {st1}: {raw1[:160]!r}"
+            if st1 == 200:
                 d1 = self.parse_json(raw1) or {}
                 spec = d1.get("spec") or {}
                 return "PASS", f"AI drafted chart_type={spec.get('chart_type')}, dataset={spec.get('dataset')}, group_by={spec.get('group_by')}"

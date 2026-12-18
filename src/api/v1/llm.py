@@ -20,7 +20,12 @@ from src.setup.activity_logger import log_admin_action
 from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
 from src.setup.document_extractor import extract_rubric_text
-from src.setup.llm_client import generate_structured_json, get_llm_status
+from src.setup.llm_client import (
+    LlmUnavailableError,
+    UNAVAILABLE_USER_MESSAGE,
+    generate_structured_json,
+    get_llm_status,
+)
 
 router = APIRouter(prefix="/admin/llm", tags=["Admin AI / Local LLM"])
 
@@ -349,11 +354,12 @@ def _heuristic_draft_from_text(prompt: str, doc_text: str, explicit_name: str, e
 @router.get("/status")
 async def admin_llm_status(
     current_user: CurrentUser,
-    probe: bool = Query(False, description="When true, actively ping the configured LLM VM"),
+    probe: bool = Query(True, description="Actively verify Local LLM VM reachability (cached 30s)"),
+    force: bool = Query(False, description="Bypass cache and probe immediately"),
 ):
-    """Inspect local LLM VM connection status (Admin/Super Admin only; zero secrets)."""
+    """Inspect local LLM VM availability & reachability status (Admin/Super Admin only; zero secrets)."""
     _require_admin(current_user)
-    return await get_llm_status(probe=probe)
+    return await get_llm_status(probe=probe, force=force)
 
 
 @router.post("/draft-form")
@@ -372,6 +378,13 @@ async def admin_ai_draft_form(
     writes directly to the live database.
     """
     _require_admin(current_user)
+
+    llm_status = await get_llm_status(probe=True)
+    if not llm_status.get("available"):
+        raise HTTPException(
+            status_code=503,
+            detail=llm_status.get("reason") or UNAVAILABLE_USER_MESSAGE,
+        )
 
     clean_prompt = (prompt or "").strip()
     doc_text = ""
@@ -427,6 +440,8 @@ async def admin_ai_draft_form(
             schema_cls=AiFormDraftSchema,
             fallback_builder=lambda: _heuristic_draft_from_text(clean_prompt, doc_text, form_name, existing_form),
         )
+    except LlmUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc) or UNAVAILABLE_USER_MESSAGE) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
