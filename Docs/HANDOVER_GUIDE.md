@@ -7,13 +7,14 @@
 
 ## 1. System Overview & Repository Map
 
-PBAS is split across **3 Git repositories** running on a single college Linux VM behind host **Nginx** (HTTPS at `https://pbas.dypiu.ac.in`):
+PBAS is split across **4 Git repositories** running on a single college Linux VM behind host **Nginx** (HTTPS at `https://pbas.dypiu.ac.in`):
 
 | Repository | Purpose | Tech Stack | Production Container / Port | Testing Container / Port |
 |---|---|---|---|---|
 | **`Faculty_appraisal`** | Core REST API (`/api/v1`, `/api/v2`), DB migrations, auth, file storage | FastAPI, Python 3.12, SQLAlchemy Async, PostgreSQL, Gunicorn | `faculty_appraisal_backend` (`8000 -> 8080`) | `faculty_appraisal_backend_test` (`8002 -> 8080`) |
 | **`Appraisal-form-2.0`** | Faculty, HOD, Director, Dean, Center Head, RO, Registrar, VC & Non-Teaching Portal | React 19, Vite 8, React Router 7, Axios | `faculty_appraisal_frontend` (`3000 -> 8080`) | `faculty_appraisal_frontend_test` (`3002 -> 8080`) |
-| **`pbas_admin`** | Standalone Admin & Super-Admin Portal (`/panel`) | React, Vite, runtime `config.js` via `docker-entrypoint.sh` | `pbas_admin` (`8007 -> 8080`) | `pbas_admin_test` (`3006 -> 8080`) |
+| **`pbas_admin`** | Standalone Admin & Super-Admin Portal (`/panel`) | React, Vite, runtime `config.js` via `docker-entrypoint.sh` | `pbas_admin` (`3007 -> 8080`) | `pbas_admin_test` (`3006 -> 8080`) |
+| **`Faculty_appraisal_Analytics`** | HR Executive Report, Custom Dashboard, Research Analytics (`/Analytics`) | FastAPI, React, Vite, SQLAlchemy, Gunicorn | `faculty_appraisal_analytics` (`8004 -> 8080`) | `faculty_appraisal_analytics_test` (`8082 -> 8080`) |
 
 ### Databases & Storage on the VM
 - **Production PostgreSQL DB:** `faculty_appraisal` (DB user: `fac_user`)
@@ -66,7 +67,7 @@ Follow this lightweight Agile workflow so bugs don't break live appraisals durin
    - Follow Conventional Commits (`feat(scope): ...`, `fix(scope): ...`, `security: ...`, `docs: ...`).
 3. **Environment Promotion Rule (Non-Negotiable):**
    ```text
-   Local Dev + Automated Tests  ──►  Testing Server (8002 / 3002 / 3006)  ──►  Production (8000 / 3000 / 8007)
+   Local Dev + Automated Tests  ──►  staging branch (Auto-CI + Auto-Deploy Testing: 8002/3002/3006/8082)  ──►  main (Manual Prod: 8000/3000/3007/8004)
    ```
    - **ALWAYS** deploy and end-to-end test on the **Testing** stack first (`faculty_appraisal_backend_test`, `faculty_appraisal_test`).
    - **ALWAYS** take a quick `pg_dump` backup of `faculty_appraisal` before deploying schema or auth changes to Production.
@@ -154,7 +155,7 @@ The following items are **intentionally excluded from Git**. Outgoing maintainer
 
 ---
 
-## 6. Recent Platform Modules Added (Migrations `042`–`045`)
+## 6. Recent Platform Modules Added (Migrations `042`–`046`)
 
 Future maintainers should be aware of these production-grade modules built across the 4 repositories:
 
@@ -162,21 +163,33 @@ Future maintainers should be aware of these production-grade modules built acros
    - All admin mutations, auth/security failures, and form submissions write structured rows to `activity_logs` (exportable as CSV from `pbas_admin`). Deleting a user preserves their historical logs and appraisal trail (`user_deleted` event).
 2. **Scheduled Server Maintenance Countdown Broadcast (`migrations/042_maintenance_alerts.sql`, `src/api/v1/maintenance.py`):**
    - Admins trigger a countdown (default 10 minutes) from `pbas_admin` sidebar before stopping/updating servers. Online users in `Appraisal-form-2.0` see a top sliding marquee banner + OS desktop/side notification warning them to save work. At `00:00`, ONLY admins receive the *"Safe to Stop Server"* desktop popup/chime.
-3. **Optimistic & Pessimistic Concurrency Locking (`migrations/043_optimistic_locking_versions.sql`, `src/setup/locking.py`):**
-   - Prevents stale-tab overwrites across `appraisal_snapshots`, `declarations`, and `form_section_definitions` using PostgreSQL `SELECT ... FOR UPDATE` and `expected_version` (`HTTP 409 Conflict`). Tracked per-tab in `Appraisal-form-2.0/src/utils/snapshotVersionStore.js`.
-4. **Dynamic Analytics Portal Access Control & Keycloak SSO (`migrations/044_analytics_access_policies.sql`, `src/api/v1/analytics_access.py`):**
-   - Super Admin toggles which leadership/management roles can access `Faculty_appraisal_Analytics` and assigns data scopes (`all`, `division`, `school`, `department`) from `pbas_admin` → **Developer → Security**. `super_admin` is locked ON; `faculty` and `non_teaching_staff` are permanently blocked. Exposes `GET /api/v1/analytics-access/me` so future buttons in `Appraisal-form-2.0` need zero backend changes.
+3. **4-Layer Multi-Tab & Reviewer Concurrency Control (`migrations/043_optimistic_locking_versions.sql`, `migrations/046_nt_optimistic_locking_version.sql`, `src/setup/locking.py`):**
+   - Prevents stale-tab overwrites, Reject-vs-Approve 2-tab races, and backward workflow regressions across `appraisal_snapshots`, `declarations`, `form_section_definitions`, and `non_teaching_appraisals`:
+     1. PostgreSQL `SELECT ... FOR UPDATE` row locking.
+     2. Forward-only Finite State Machine (FSM) guards on Teaching (`remarks.py`) and Non-Teaching (`non_teaching.py`) reviews.
+     3. Optimistic `version` / `expected_version` enforcement (`HTTP 409 Conflict`).
+     4. Real-time browser cross-tab sync (`BroadcastChannel` + `CrossTabReviewBanner.jsx` in `Appraisal-form-2.0`).
+4. **Dynamic Analytics Portal Access Control, Canonical Entity Resolution & Keycloak SSO (`migrations/044_analytics_access_policies.sql`, `src/api/v1/analytics_access.py`):**
+   - Super Admin toggles which leadership/management roles can access `Faculty_appraisal_Analytics` and assigns data scopes (`all`, `division`, `school`, `department`) from `pbas_admin` → **Developer → Security**. `super_admin` is locked ON; `faculty` and `non_teaching_staff` are permanently blocked.
+   - `Faculty_appraisal_Analytics/app/utils/entity_resolution.py` normalizes messy free-text journal indexing/quartiles, publishers, patent statuses, designations, and school-level departments across all research dashboards.
 5. **PowerBI-Lite Custom Analytics Dashboard (`migrations/045_custom_analytics_widgets.sql`):**
    - Persists declarative, whitelisted chart widgets (`custom_analytics_widgets`) built in `Faculty_appraisal_Analytics` across 4 datasets and 6 chart types, strictly scoped to each viewer.
-6. **Pluggable Local LLM Service & AI Assistants (`src/setup/llm_client.py`, `src/setup/document_extractor.py`, `src/api/v1/llm.py`):**
+6. **Pluggable Local LLM Service & Live Availability Safety Gate (`src/setup/llm_client.py`, `src/setup/document_extractor.py`, `src/api/v1/llm.py`):**
    - Powers **AI Dynamic Form Drafting (Prompt / PDF / DOCX)** in `pbas_admin` and **Zero-PII "Ask AI to Build a Chart"** in `Faculty_appraisal_Analytics`. Plugs into a future college LLM VM purely via `.env`.
+   - Runs a cached 30s backend reachability probe + 45s frontend polling: when the LLM VM is offline or unconfigured, AI controls automatically disable with `"AI features are not available right now."` and AI endpoints enforce `HTTP 503` (auto-unlocking with zero restart once online).
+7. **Intranet-Safe Testing-Only CI/CD & Automated Testing Backups (`scripts/ci/`):**
+   - `.github/workflows/ci-cd-testing.yml` across all 4 repos runs Cloud CI (`pytest` / `vite build`) on `staging` & `main` and deploys ONLY `staging` → `*_test` containers via `scripts/ci/deploy_test.sh` (with health checks & automatic `:prev-test` rollback).
+   - `scripts/ci/auto_backup_test.sh` runs daily verified testing DB (`pg_dump | gzip`) + `uploads_test/` backups with an 85% disk-space guard and 7-day retention.
 
 ---
 
 ## 7. Further Reading
-- **[Local LLM & AI Integration Guide](LOCAL_LLM_AND_AI_INTEGRATION_GUIDE.md)** — How to connect the college's internal LLM VM via `.env`, security/PII guardrails, and PDF/DOCX extraction limits.
+- **[Testing-Server-Only CI/CD Pipeline Guide](CICD_TESTING_PIPELINE_GUIDE.md)** — `staging` vs `main` workflow, intranet VM setup (works with public IP disabled), Self-Hosted Runner vs Auto-Poller modes, and rollback.
+- **[Backup & Restore Guide](BACKUP_AND_RESTORE_GUIDE.md)** — Super Admin API, CLI `pg_dump`/restore, and Method 3 automated daily testing backup timer.
+- **[Local LLM & AI Integration Guide](LOCAL_LLM_AND_AI_INTEGRATION_GUIDE.md)** — How to connect the college's internal LLM VM via `.env`, live availability `503` safety gate, and PDF/DOCX extraction limits.
+- **[SDLC Plan: AI Support Assistant & Research Publication Verification](SDLC_AI_SUPPORT_AND_RESEARCH_VERIFICATION_PLAN.md)** — Planned roadmap for Multi-Portal AI Support Chatbot and CrossRef/OpenAlex/DOAJ research verification.
 - **[Dynamic Form Builder & Multi-Year Data Preservation Guide](DYNAMIC_FORM_BUILDER_GUIDE.md)** — How custom forms work across all repos, AI form drafting, annual form rollout playbook, and multi-year preservation gotchas.
 - **[Testing, Docker Deployment & Emergency Runbook](TESTING_AND_DEPLOYMENT_RUNBOOK.md)** — Exact commands for testing, building, deploying (all 4 services), maintenance alerts, backing up, and fixing outages.
 - **[Security Postmortem & Engineering Guardrails](SECURITY_POSTMORTEM_AND_GUARDRAILS.md)** — Deep dive on every security invariant and how to test them.
-- **[Analytics Architecture & Features Guide](../../Faculty_appraisal_Analytics/Docs/ANALYTICS_ARCHITECTURE_AND_FEATURES.md)** — HR Executive Report, Custom Dashboard, RBAC scoping, and Keycloak SSO in `Faculty_appraisal_Analytics`.
+- **[Analytics Architecture & Features Guide](../../Faculty_appraisal_Analytics/Docs/ANALYTICS_ARCHITECTURE_AND_FEATURES.md)** — HR Executive Report, Custom Dashboard, Canonical Entity Resolution, RBAC scoping, and Keycloak SSO in `Faculty_appraisal_Analytics`.
 - **[Developer Architecture Guide](DEVELOPER_GUIDE.md)** & **[API Reference](frontend_api_reference.md)** — Detailed code and API documentation.
