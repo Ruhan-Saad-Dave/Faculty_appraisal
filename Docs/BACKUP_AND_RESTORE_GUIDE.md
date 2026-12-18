@@ -176,3 +176,58 @@ To run this backup every night at 3:00 AM, add the following line to the host's 
 ```cron
 0 3 * * * root /bin/bash /opt/faculty_appraisal/backup.sh >/dev/null 2>&1
 ```
+
+---
+
+## Method 3: Automated Testing-Server Backup (`scripts/ci/auto_backup_test.sh` + `systemd` Timer)
+
+For the **Testing Server** (without hardcoding passwords or risking production), use `scripts/ci/auto_backup_test.sh`:
+- Safely parses `DATABASE_URL` from `/home/dypiu/Faculty_appraisal/.env.test` (automatically maps `host.docker.internal` → `127.0.0.1`).
+- **Hard Guard:** Refuses to run if the DB name is `faculty_appraisal` (production) or does not include `test`/`staging`/`demo`.
+- **Disk-Space Guard:** Aborts cleanly if disk usage `>= 85%`.
+- **Integrity + Checksums:** Runs `gzip -t` and `tar -tzf`, writes a `.sha256` manifest, sets `chmod 600`, and automatically prunes backups older than **7 days**.
+
+### Setup on the Testing Server VM (Daily 2:00 AM)
+```bash
+cp /home/dypiu/Faculty_appraisal/scripts/ci/auto_backup_test.sh /home/dypiu/pbas_ci/auto_backup_test.sh
+chmod 755 /home/dypiu/pbas_ci/auto_backup_test.sh
+
+# Smoke-test once manually
+/home/dypiu/pbas_ci/auto_backup_test.sh
+ls -lh /home/dypiu/backups/test_automated/db /home/dypiu/backups/test_automated/uploads
+
+# Install daily 2:00 AM systemd timer
+sudo tee /etc/systemd/system/pbas-test-backup.service > /dev/null << 'EOF'
+[Unit]
+Description=PBAS Testing Server Daily Automated Backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=dypiu
+ExecStart=/home/dypiu/pbas_ci/auto_backup_test.sh
+EOF
+
+sudo tee /etc/systemd/system/pbas-test-backup.timer > /dev/null << 'EOF'
+[Unit]
+Description=Run PBAS Testing Server Backup Daily at 02:00
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+Unit=pbas-test-backup.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now pbas-test-backup.timer
+sudo systemctl list-timers | grep pbas-test-backup
+```
+
+### Verify a Compressed Backup (Read-Only)
+```bash
+sha256sum -c /home/dypiu/backups/test_automated/manifests/<TIMESTAMP>.sha256
+zcat /home/dypiu/backups/test_automated/db/<FILE>.sql.gz | head -n 30
+```
