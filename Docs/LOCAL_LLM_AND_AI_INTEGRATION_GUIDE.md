@@ -2,7 +2,9 @@
 
 PBAS includes a **provider-agnostic, pluggable Local LLM architecture** designed to connect to an internal university/college LLM VM (such as **Ollama**, **vLLM**, **llama.cpp server**, **TGI**, **LiteLLM**, or a custom internal HTTP wrapper) with **zero code changes** — purely via `.env`.
 
-When no LLM VM is connected (`LLM_ENABLED=false`, the default), PBAS degrades gracefully to **Smart Local Draft / Prompt Mode** so all UI flows remain usable, testable, and demo-ready offline.
+When no LLM VM is connected (`LLM_ENABLED=false`, the default) or when a configured LLM VM is unreachable, PBAS activates its **Live Availability Safety Gate**: AI endpoints return **`HTTP 503`** (`"AI features are not available right now."`) and all AI UI controls automatically disable with that notice. As soon as the LLM VM comes online, background health probes detect it and unlock AI controls automatically — **no restart required**.
+
+*(For offline local developer testing without an LLM VM, you can explicitly opt into the deterministic heuristic parser by setting `LLM_ALLOW_LOCAL_FALLBACK=true` in `.env.local`.)*
 
 ---
 
@@ -56,24 +58,38 @@ LLM_CUSTOM_RESPONSE_PATH=data.text
 LLM_TIMEOUT_SECONDS=60
 ```
 
-### Option D: Standby / Offline Mode (Default)
+### Option D: Offline Safety Gate (Default — Production & Staging)
 ```env
 LLM_ENABLED=false
 LLM_PROVIDER=mock
+LLM_ALLOW_LOCAL_FALLBACK=false
 ```
+- UI controls automatically show `"AI features are not available right now."` and prevent submission.
+- `POST /api/v1/admin/llm/draft-form` and `POST /api/v1/analytics/custom/ai-draft-chart` enforce `HTTP 503 Service Unavailable`.
+
+### Option E: Opt-In Local Dev Fallback (Local Testing Only)
+```env
+LLM_ENABLED=false
+LLM_ALLOW_LOCAL_FALLBACK=true
+```
+- Enables the deterministic local heuristic parser for unit tests or offline local demos without a running LLM VM.
 
 ---
 
-## 3. Verifying Connectivity After Wiring the VM
+## 3. Automatic Availability Detection & Verification
 
-1. **In Admin Panel (`pbas_admin`):** Open **Developer → Security** and check the **Local LLM VM** row inside the **Security Status** card — it updates automatically from `Standby (Smart Local Draft)` to `openai_compatible (qwen2.5:14b)` (or your configured provider/model).
+- **Backend Probe Cache (`30s` TTL, `2.5s` timeout):** `get_llm_status(probe=True)` pings `/models` (`openai_compatible`), `/api/tags` (`ollama`), or `LLM_BASE_URL` (`custom_http`). If a live generation request fails with an HTTP error mid-session, the probe cache resets immediately and returns `HTTP 503`.
+- **Frontend Background Polling (`45s` interval):** Admin (`DynamicFormPage`, `AiFormDraftModal`, `AIBox`, `SecurityPage`) and Analytics (`CustomDashboardPage`) poll their LLM status endpoint every 45 seconds — automatically unlocking controls when the VM comes online and locking them again if it goes down.
+
+To manually verify connectivity after wiring the VM:
+1. **In Admin Panel (`pbas_admin`):** Open **Developer → Security** and check the **Local LLM VM** row inside the **Security Status** card — it switches from `Unavailable (Offline)` to `Online (<provider>: <model>)`.
 2. **Active Health Probe (Admin JWT required):**
    ```bash
    curl -H "Authorization: Bearer <ADMIN_JWT>" \
-     "http://127.0.0.1:8000/api/v1/admin/llm/status?probe=true"
+     "http://127.0.0.1:8002/api/v1/admin/llm/status?probe=true&force=true"
    ```
-   Look for `"configured": true, "reachable": true`. (This endpoint **never** returns `LLM_API_KEY` or credentials.)
-3. **In Analytics Portal (`/Analytics`):** Open **Custom Dashboard** — the badge on **"✨ Ask AI to Build a Chart"** automatically switches from `Smart Local Prompt Mode (LLM VM Standby)` to `Connected (<provider>: <model>)`.
+   Look for `"configured": true, "available": true, "reachable": true`. (This endpoint **never** returns `LLM_API_KEY` or credentials.)
+3. **In Analytics Portal (`/Analytics`):** Open **Custom Dashboard** — the badge on **"Ask AI to Build a Chart"** automatically switches from `Unavailable (Offline)` to `Online (<provider>: <model>)` and enables the prompt input.
 
 ---
 

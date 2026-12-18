@@ -135,46 +135,66 @@ sudo docker run -d \
   faculty_appraisal_frontend:test
 ```
 
-### 2.4 Admin Panel (`pbas_admin` — Production `8007` & Testing `3006`)
+### 2.4 Admin Panel (`pbas_admin` — Production `3007` & Testing `3006`)
 `pbas_admin` injects `window.APP_CONFIG` at container startup via `docker-entrypoint.sh` from `--env-file`:
 ```bash
 cd /home/dypiu/pbas_admin
 git pull origin main
 
-# Build once
-sudo docker build --no-cache -t pbas_admin:test .
-
-# Run Testing Admin Panel
+# Build Testing Admin Panel
+sudo docker build -t pbas_admin:test .
 sudo docker rm -f pbas_admin_test
 sudo docker run -d \
   --restart unless-stopped \
   --name pbas_admin_test \
   --env-file /home/dypiu/pbas_admin/.env.test \
-  -p 127.0.0.1:3006:8080 \
+  -p 3006:8080 \
   pbas_admin:test
 ```
-*(For Production `pbas_admin`, use `--name pbas_admin`, `--env-file /home/dypiu/pbas_admin/.env`, and `-p 127.0.0.1:8007:8080`.)*
+*(For Production `pbas_admin`, use `--name pbas_admin`, `--env-file /home/dypiu/pbas_admin/.env`, and `-p 127.0.0.1:3007:8080` behind Nginx `/panel/`.)*
 
-### 2.4 Analytics Portal (`Faculty_appraisal_Analytics`) — Build & Run
-Ensure `/home/dypiu/Faculty_appraisal_Analytics/.env` uses the **same `DATABASE_URL` and `JWT_SECRET_KEY`** as `faculty_appraisal_backend` (or `.env.test` for test) so `#token=` single-click launch from `pbas_admin` and live `analytics_access_policies` enforcement work seamlessly:
+### 2.5 Analytics Portal (`Faculty_appraisal_Analytics` — Production `8004` & Testing `8082`)
+Ensure `/home/dypiu/Faculty_appraisal_Analytics/.env.test` (or `.env` for production) uses the **same `DATABASE_URL` and `JWT_SECRET_KEY`** as the matching `faculty_appraisal_backend` container so `#token=` single-click launch from `pbas_admin` and live `analytics_access_policies` enforcement work seamlessly.
 
+**Testing Server (`:8082`):**
 ```bash
 cd /home/dypiu/Faculty_appraisal_Analytics
 git pull origin main
-
-sudo docker build --no-cache -t faculty_appraisal_analytics:test .
+sudo docker build --build-arg VITE_API_BASE_URL="/Analytics" -t faculty_appraisal_analytics:test .
 sudo docker rm -f faculty_appraisal_analytics_test
 sudo docker run -d \
   --restart unless-stopped \
   --name faculty_appraisal_analytics_test \
   --add-host=host.docker.internal:host-gateway \
   --env-file /home/dypiu/Faculty_appraisal_Analytics/.env.test \
-  -p 127.0.0.1:8082:8080 \
+  -p 8082:8080 \
   faculty_appraisal_analytics:test
 ```
-*(In `pbas_admin/.env.test`, set `VITE_ANALYTICS_URL` to your test Analytics URL if served on a separate port; in production behind Nginx `/Analytics`, leave it blank to use `/Analytics`.)*
 
-### 2.5 Safe Production Restart Procedure (Using Scheduled Maintenance Broadcast)
+**Production Server (`:8004`, behind Nginx `/Analytics/`):**
+```bash
+cd /home/dypiu/Faculty_appraisal_Analytics
+git pull origin main
+sudo docker build --build-arg VITE_API_BASE_URL="/Analytics" -t faculty_appraisal_analytics .
+sudo docker rm -f faculty_appraisal_analytics
+sudo docker run -d \
+  --restart unless-stopped \
+  --name faculty_appraisal_analytics \
+  --add-host=host.docker.internal:host-gateway \
+  --env-file /home/dypiu/Faculty_appraisal_Analytics/.env \
+  -p 127.0.0.1:8004:8080 \
+  faculty_appraisal_analytics
+```
+*(Always keep `--build-arg VITE_API_BASE_URL="/Analytics"` when behind Nginx `/Analytics/` so API calls route to `/Analytics/api/...` rather than colliding with the main backend's `/api/` location.)*
+
+### 2.6 Automated Staging E2E Test Suite (`scripts/test_server_e2e.py`)
+After deploying to the **Testing Server** (`8002`, `3002`, `3006`, `8082`), run the self-cleaning 54-check E2E verification script (it refuses to run against `pbas.dypiu.ac.in` or port `8000` by design):
+```bash
+cd Faculty_appraisal
+python scripts/test_server_e2e.py --host http://<VM_PUBLIC_IP>
+```
+
+### 2.7 Safe Production Restart Procedure (Using Scheduled Maintenance Broadcast)
 Before restarting production containers during working hours:
 1. Open `pbas_admin` → click **Maintenance Alert** in the sidebar → start a **10-minute** countdown (all online faculty immediately see the top scrolling banner + OS desktop/side popup advising them to save drafts).
 2. Wait until the countdown reaches **`00:00`** and your Admin panel triggers the **"Safe to Stop Server"** notification.
@@ -291,7 +311,17 @@ asyncio.run(reset())
 "
 ```
 
-### 4.6 Audit Existing Users & Uploaded Files Integrity (Read-Only)
+### 4.6 Backfilling Relational Research Tables from `appraisal_snapshots`
+If historical `appraisal_snapshots` exist in a restored database whose relational research tables (`journal_publications`, `book_publications`, `patents`, `research_projects`, `external_research_projects`, `research_proposals`, `conferences`, `awards`, `research_guidance`) are empty, run the idempotent backfill script (dry-run first):
+```bash
+sudo docker cp ~/Faculty_appraisal/scripts/backfill_research_tables.py faculty_appraisal_backend:/app/backfill_research_tables.py
+sudo docker exec -it faculty_appraisal_backend python /app/backfill_research_tables.py --dry-run
+sudo docker exec -it faculty_appraisal_backend python /app/backfill_research_tables.py --apply
+sudo docker exec faculty_appraisal_backend rm -f /app/backfill_research_tables.py
+```
+*(Note: If a database dump was restored as `postgres` instead of `fac_user`, apply new `ALTER TABLE` migrations as `postgres` and run `GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO fac_user;` so the backend role can read/write new tables and columns.)*
+
+### 4.7 Audit Existing Users & Uploaded Files Integrity (Read-Only)
 - **Check container logs:** `sudo docker logs --tail 80 faculty_appraisal_backend`
 - **Check Nginx errors:** `sudo tail -n 30 /var/log/nginx/error.log`
 - **Check disk space:** `df -h /` (if disk hits 100%, Postgres & Docker stop writing!)
