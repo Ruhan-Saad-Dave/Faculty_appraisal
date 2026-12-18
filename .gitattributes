@@ -1,0 +1,2 @@
+# Ensure Linux shell scripts always keep LF line endings on Windows checkouts
+*.sh text eol=lf

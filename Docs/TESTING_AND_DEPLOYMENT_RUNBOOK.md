@@ -3,6 +3,8 @@
 > **Keep secrets out of Git:** Replace placeholders like `<VM_INTERNAL_IP>`, `<VM_PUBLIC_IP>`, and `<NEW_PASSWORD>` with the real values shared privately during handover.
 >
 > **Want to run the full stack locally with dummy data (no PostgreSQL or Docker needed)?** See **[`LOCAL_DEMO_SETUP.md`](LOCAL_DEMO_SETUP.md)** (`python scripts/local_demo/run_backend.py`).
+>
+> **Automated Testing-Server-Only CI/CD (`staging` branch → `*_test` containers, intranet-safe with no public IP):** See **[`CICD_TESTING_PIPELINE_GUIDE.md`](CICD_TESTING_PIPELINE_GUIDE.md)**.
 
 ---
 

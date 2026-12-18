@@ -1,0 +1,54 @@
+name: PBAS Backend CI & Testing Auto-Deploy
+
+on:
+  push:
+    branches: [staging, main]
+  pull_request:
+    branches: [staging, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Backend Pytest Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies + test tools
+        run: |
+          uv pip install --system -r pyproject.toml
+          uv pip install --system pytest pytest-asyncio aiosqlite
+
+      - name: Run backend test suite
+        env:
+          TESTING: "True"
+          USE_LOCAL_AUTH: "true"
+          PYTHONPATH: "."
+        run: pytest -q
+
+  deploy-testing:
+    name: Deploy to Testing Server (:8002)
+    needs: ci
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/staging' &&
+      vars.ENABLE_STAGING_RUNNER == 'true'
+    runs-on: [self-hosted, pbas-testing]
+    concurrency:
+      group: deploy-testing-backend
+      cancel-in-progress: false
+    steps:
+      - name: Deploy testing backend container (production-isolated)
+        run: /home/dypiu/pbas_ci/deploy_test.sh backend
