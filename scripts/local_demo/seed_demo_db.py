@@ -1381,6 +1381,8 @@ async def seed_all():
 
         await db.commit()
 
+    await engine.dispose()
+
     target_display = urlparse(os.environ["DATABASE_URL"]).path.lstrip("/") if USE_ENV_DB else str(DB_PATH)
     print("=" * 68)
     print(f"SUCCESS: Seeded synthetic demo DB -> {target_display}")
