@@ -1312,3 +1312,46 @@ async def get_available_cycles(current_user: CurrentUser, db: AsyncSession = Dep
             })
         
     return cycles
+
+
+@router.get("/window-status")
+async def get_appraisal_window_status(
+    current_user: CurrentUser,
+    academic_year: str = Query(..., description="Academic year, e.g. 2026-2027"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Returns whether the appraisal submission window is open or closed for the given
+    academic year, matching the cycle gate enforced on POST /appraisal/submit.
+    """
+    res = await db.execute(
+        select(AppraisalConfig).where(AppraisalConfig.academic_year == academic_year)
+    )
+    cycle_config = res.scalar_one_or_none()
+    is_open = True if cycle_config is None else bool(cycle_config.is_open)
+    return {
+        "academic_year": academic_year,
+        "is_open": is_open,
+        "status": "open" if is_open else "closed",
+        "submission_start": (
+            cycle_config.submission_start.isoformat()
+            if cycle_config and cycle_config.submission_start
+            else None
+        ),
+        "submission_end": (
+            cycle_config.submission_end.isoformat()
+            if cycle_config and cycle_config.submission_end
+            else None
+        ),
+        "locked_actions": (
+            []
+            if is_open
+            else ["save_draft", "submit", "upload_attachment", "delete_attachment"]
+        ),
+        "allow_resubmission_after_rejection": is_open,
+        "message": (
+            None
+            if is_open
+            else f"Appraisal submission for Academic Year {academic_year} is closed."
+        ),
+    }

@@ -109,3 +109,13 @@ async def test_appraisal_snapshot_and_submit(client: AsyncClient, auth_headers: 
     decl = status_res.json()["declaration"]
     assert decl["status"] == "Pending Director Review"
     assert decl["grand_total"] == 20
+
+    # Check window-status endpoint (unauth blocked 401; authenticated returns 200 open)
+    assert (await client.get(f"/api/v1/appraisal/window-status?academic_year={YEAR}")).status_code == 401
+    win_res = await client.get(
+        f"/api/v1/appraisal/window-status?academic_year={YEAR}", headers=auth_headers
+    )
+    assert win_res.status_code == 200
+    assert win_res.json()["academic_year"] == YEAR
+    assert win_res.json()["is_open"] is True
+    assert win_res.json()["status"] == "open"
