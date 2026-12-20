@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Numeric, Integer, ForeignKey, JSON, DateTime, Date, Boolean
+from sqlalchemy import Column, String, Text, Numeric, Integer, ForeignKey, JSON, DateTime, Date, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship, validates
 import uuid
@@ -350,6 +350,26 @@ class CustomAnalyticsWidget(Base):
     is_pinned = Column(Boolean, nullable=False, default=True)
     created_by = Column(String(255), nullable=False)
     created_by_role = Column(String(50), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AiCopilotSession(Base):
+    """Per-user persistent AI Co-Pilot chat session for cross-device continuity (strictly owner-scoped, zero BYOK keys)."""
+    __tablename__ = "ai_copilot_sessions"
+
+    id = Column(String(64), primary_key=True)
+    owner_email = Column(String(255), nullable=False, index=True)
+    portal = Column(String(32), nullable=False, index=True)  # "admin_form" | "analytics_chart"
+    title = Column(String(160), nullable=False)
+    form_name = Column(String(160), nullable=True)
+    mode = Column(String(20), nullable=False, default="new")  # "new" | "modify"
+    messages_json = Column(Text, nullable=False, default="[]")
+    latest_result_json = Column(Text, nullable=True)
+    rubric_file_name = Column(String(255), nullable=True)
+    rubric_context_text = Column(Text, nullable=True)
+    turn_count = Column(Integer, nullable=False, default=0)
+    status = Column(String(32), nullable=False, default="needs_clarification")
     created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 

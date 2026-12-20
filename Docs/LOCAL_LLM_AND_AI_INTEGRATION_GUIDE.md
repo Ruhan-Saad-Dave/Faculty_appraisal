@@ -113,8 +113,9 @@ To manually verify connectivity after wiring the VM:
    - Allows testing and using the Conversational Co-Pilot before the college Local LLM VM is online (`LLM_ALLOW_BYOK`: defaults to `true` on Staging/Testing, `false` when `ENVIRONMENT=production`).
    - Keys are stored **ONLY in browser `sessionStorage`** (wiped on tab close or logout — never saved in `localStorage`, PostgreSQL, or logs) and forwarded per request via HTTPS headers (`X-LLM-BYOK-Provider`, `X-LLM-BYOK-Key`, `X-LLM-BYOK-Model`).
    - **100% SSRF-Proof Provider Allowlist:** Only hardcoded HTTPS providers are accepted (`gemini`, `openai`, `groq`, `openrouter`) — arbitrary user-supplied URLs are rejected (`HTTP 400`).
-5. **Role-Based Access & Comprehensive Security Audit Logging (`activity_logs`):**
+5. **Role-Based Access, Cross-Device Private Sessions & Security Audit Logging:**
    - `/api/v1/admin/llm/*` requires `admin` or `super_admin` (`403` for faculty/staff).
+   - **Per-User Cross-Device Chat Continuity (`ai_copilot_sessions`, Migration 047):** Each admin/HR user's Co-Pilot chat history and latest draft blueprint sync automatically across laptops/devices (`GET/DELETE /api/v1/admin/llm/sessions` and `/api/v1/analytics/custom/ai-sessions`, capped at 20 sessions per user per portal). Every query enforces strict `owner_email == current_user.email` isolation (Anti-IDOR — even another `super_admin` cannot view, delete, or overwrite someone else's session). BYOK API keys and live faculty PII are **never** written to `ai_copilot_sessions`.
    - `/api/v1/analytics/custom/ai-draft-chart` enforces `analytics_access_policies` and the user's confidentiality scope (`403` if a scoped Director prompts for another school or Non-Teaching data).
    - Every AI interaction, BYOK verification, rate-limit hit, and blocked guardrail event is written to the shared `activity_logs` table (`ai_form_copilot_turn`, `ai_chart_copilot_turn`, `ai_byok_verified`, `ai_guardrail_blocked`, `ai_rate_limited`) recording actor email, role, purpose, provider/mode, and outcome — **never storing BYOK keys, uploaded file contents, or faculty PII**.
 

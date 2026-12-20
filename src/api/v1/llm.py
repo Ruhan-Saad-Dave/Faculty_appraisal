@@ -8,14 +8,18 @@ Admin-only Pluggable Local LLM Endpoints:
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
 from typing import List, Literal, Optional
+import uuid
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.models.core import AiCopilotSession
 from src.setup.activity_logger import log_admin_action, log_security_event
 from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
@@ -626,6 +630,237 @@ async def admin_verify_byok_key(
     return result
 
 
+_ADMIN_FORM_PORTAL = "admin_form"
+_MAX_SESSIONS_PER_ADMIN = 20
+_MAX_STORED_MESSAGES = 24
+
+
+def _safe_load_json(raw: Optional[str], default):
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+async def _upsert_admin_copilot_session(
+    db: AsyncSession,
+    *,
+    owner_email: str,
+    session_id: Optional[str],
+    user_prompt: str,
+    prior_history: list[dict[str, str]],
+    mode: str,
+    form_name: str,
+    rubric_file_name: Optional[str],
+    rubric_context_text: Optional[str],
+    response_payload: dict,
+) -> str:
+    """Persist an Admin's private Form Co-Pilot session (strictly owner-scoped, zero BYOK keys)."""
+    owner = owner_email.strip().lower()
+    now = datetime.now(timezone.utc)
+
+    existing_row: Optional[AiCopilotSession] = None
+    if session_id and session_id.strip():
+        res = await db.execute(
+            select(AiCopilotSession).where(
+                AiCopilotSession.id == session_id.strip(),
+                func.lower(AiCopilotSession.owner_email) == owner,
+                AiCopilotSession.portal == _ADMIN_FORM_PORTAL,
+            )
+        )
+        existing_row = res.scalar_one_or_none()
+
+    messages = _safe_load_json(existing_row.messages_json, []) if existing_row else []
+    if not messages and prior_history:
+        messages = [
+            {"role": m["role"], "content": str(m["content"])[:1200]}
+            for m in prior_history[-_MAX_STORED_MESSAGES:]
+            if m.get("role") in ("user", "assistant") and m.get("content")
+        ]
+
+    messages.append({"role": "user", "content": (user_prompt or "Uploaded rubric")[:1200]})
+    messages.append({
+        "role": "assistant",
+        "content": str(response_payload.get("assistant_message") or "")[:1500],
+        "status": response_payload.get("status") or "ready",
+        "questions": list(response_payload.get("clarifying_questions") or [])[:5],
+    })
+    messages = messages[-_MAX_STORED_MESSAGES:]
+    turn_count = sum(1 for m in messages if m.get("role") == "user")
+
+    draft_dict = response_payload.get("draft")
+    overview_dict = response_payload.get("overview")
+    title = (
+        str((draft_dict or {}).get("form_name") or "").strip()
+        or str(form_name or "").strip()
+        or str((overview_dict or {}).get("headline") or "").strip()
+        or (user_prompt or "Dynamic Form Co-Pilot").strip()
+    )[:155]
+    status_str = str(response_payload.get("status") or "ready")[:32]
+    clean_mode = "modify" if (mode or "").strip().lower() == "modify" else "new"
+
+    # Keep stored result clean (exclude large rubric_context_text duplicate & never store secrets)
+    stored_result = {
+        "status": status_str,
+        "assistant_message": response_payload.get("assistant_message") or "",
+        "clarifying_questions": response_payload.get("clarifying_questions") or [],
+        "overview": overview_dict,
+        "draft": draft_dict,
+        "summary": response_payload.get("summary"),
+        "source_mode": response_payload.get("source_mode") or "",
+    }
+
+    if existing_row is not None:
+        existing_row.title = title
+        existing_row.form_name = (form_name or existing_row.form_name or "")[:160] or None
+        existing_row.mode = clean_mode
+        existing_row.messages_json = json.dumps(messages)
+        existing_row.latest_result_json = json.dumps(stored_result)
+        if rubric_file_name:
+            existing_row.rubric_file_name = rubric_file_name[:255]
+        if rubric_context_text:
+            existing_row.rubric_context_text = rubric_context_text[:24000]
+        existing_row.turn_count = turn_count
+        existing_row.status = status_str
+        existing_row.updated_at = now
+        target_id = existing_row.id
+    else:
+        target_id = str(uuid.uuid4())
+        db.add(
+            AiCopilotSession(
+                id=target_id,
+                owner_email=owner,
+                portal=_ADMIN_FORM_PORTAL,
+                title=title,
+                form_name=(form_name or "")[:160] or None,
+                mode=clean_mode,
+                messages_json=json.dumps(messages),
+                latest_result_json=json.dumps(stored_result),
+                rubric_file_name=(rubric_file_name or "")[:255] or None,
+                rubric_context_text=(rubric_context_text or "")[:24000] or None,
+                turn_count=turn_count,
+                status=status_str,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    await db.flush()
+
+    # Auto-prune sessions beyond _MAX_SESSIONS_PER_ADMIN for this admin only
+    old_res = await db.execute(
+        select(AiCopilotSession)
+        .where(
+            func.lower(AiCopilotSession.owner_email) == owner,
+            AiCopilotSession.portal == _ADMIN_FORM_PORTAL,
+        )
+        .order_by(desc(AiCopilotSession.updated_at))
+        .offset(_MAX_SESSIONS_PER_ADMIN)
+    )
+    for old_row in old_res.scalars().all():
+        await db.delete(old_row)
+
+    await db.commit()
+    return target_id
+
+
+@router.get("/sessions")
+async def list_admin_copilot_sessions(
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """List the current admin's private Dynamic Form Co-Pilot sessions (strictly owner-scoped)."""
+    _require_admin(current_user)
+    owner = current_user.email.strip().lower()
+    res = await db.execute(
+        select(AiCopilotSession)
+        .where(
+            func.lower(AiCopilotSession.owner_email) == owner,
+            AiCopilotSession.portal == _ADMIN_FORM_PORTAL,
+        )
+        .order_by(desc(AiCopilotSession.updated_at))
+        .limit(_MAX_SESSIONS_PER_ADMIN)
+    )
+    rows = res.scalars().all()
+    return {
+        "sessions": [
+            {
+                "id": r.id,
+                "title": r.title,
+                "form_name": r.form_name or "",
+                "mode": r.mode or "new",
+                "turn_count": int(r.turn_count or 0),
+                "status": r.status or "needs_clarification",
+                "rubric_file_name": r.rubric_file_name or "",
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.get("/sessions/{session_id}")
+async def get_admin_copilot_session(
+    session_id: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Resume a specific private Co-Pilot session owned by the current admin (404 if owned by another user)."""
+    _require_admin(current_user)
+    owner = current_user.email.strip().lower()
+    res = await db.execute(
+        select(AiCopilotSession).where(
+            AiCopilotSession.id == session_id.strip(),
+            func.lower(AiCopilotSession.owner_email) == owner,
+            AiCopilotSession.portal == _ADMIN_FORM_PORTAL,
+        )
+    )
+    row = res.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    return {
+        "id": row.id,
+        "title": row.title,
+        "form_name": row.form_name or "",
+        "mode": row.mode or "new",
+        "messages": _safe_load_json(row.messages_json, []),
+        "latest_result": _safe_load_json(row.latest_result_json, None),
+        "rubric_file_name": row.rubric_file_name or "",
+        "rubric_context_text": row.rubric_context_text or "",
+        "turn_count": int(row.turn_count or 0),
+        "status": row.status or "needs_clarification",
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_admin_copilot_session(
+    session_id: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a private Co-Pilot session owned by the current admin (404 if owned by another user)."""
+    _require_admin(current_user)
+    owner = current_user.email.strip().lower()
+    res = await db.execute(
+        select(AiCopilotSession).where(
+            AiCopilotSession.id == session_id.strip(),
+            func.lower(AiCopilotSession.owner_email) == owner,
+            AiCopilotSession.portal == _ADMIN_FORM_PORTAL,
+        )
+    )
+    row = res.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Chat session not found.")
+    await db.delete(row)
+    await db.commit()
+    return {"deleted": True, "id": session_id.strip()}
+
+
 @router.post("/draft-form")
 async def admin_ai_draft_form(
     request: Request,
@@ -637,6 +872,9 @@ async def admin_ai_draft_form(
     conversation_history_json: str = Form(default=""),
     current_draft_json: str = Form(default=""),
     rubric_context_text: str = Form(default=""),
+    rubric_file_name: str = Form(default=""),
+    session_id: str = Form(default=""),
+    mode: str = Form(default="new"),
     force_generate: bool = Form(default=False),
     file: Optional[UploadFile] = File(default=None),
     x_llm_byok_provider: Optional[str] = Header(default=None, alias="X-LLM-BYOK-Provider"),
@@ -914,7 +1152,7 @@ async def admin_ai_draft_form(
         },
     )
 
-    return {
+    response_payload = {
         "status": copilot_model.status,
         "assistant_message": copilot_model.assistant_message,
         "clarifying_questions": copilot_model.clarifying_questions,
@@ -925,3 +1163,25 @@ async def admin_ai_draft_form(
         "source_mode": source_mode,
         "warnings": warnings,
     }
+
+    # 7. Persist turn to the admin's private cross-device session (best-effort, zero BYOK keys)
+    saved_session_id = session_id.strip() or None
+    if copilot_model.status != "out_of_domain":
+        try:
+            saved_session_id = await _upsert_admin_copilot_session(
+                db,
+                owner_email=current_user.email,
+                session_id=session_id,
+                user_prompt=clean_prompt or (f"Uploaded rubric: {uploaded_filename}" if uploaded_filename else ""),
+                prior_history=history,
+                mode=mode,
+                form_name=clean_form_name,
+                rubric_file_name=uploaded_filename or (rubric_file_name.strip() or None),
+                rubric_context_text=doc_text if doc_text else None,
+                response_payload=response_payload,
+            )
+        except Exception:
+            await db.rollback()
+
+    response_payload["session_id"] = saved_session_id
+    return response_payload

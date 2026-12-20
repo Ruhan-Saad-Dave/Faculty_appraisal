@@ -472,3 +472,120 @@ async def test_form_copilot_guardrails_multiturn_byok_audit_and_friendly_errors(
         al.AsyncSessionLocal = orig_session_local
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_admin_copilot_sessions_cross_device_sync_and_multi_admin_isolation(tmp_path, monkeypatch):
+    """Verify per-user cross-device chat persistence AND strict Anti-IDOR isolation between two admins."""
+    from src.models.core import AiCopilotSession
+    import src.setup.activity_logger as al
+    import src.setup.llm_client as llm_mod
+    from src.setup.llm_guardrails import reset_llm_rate_limits
+
+    db_file = tmp_path / "llm_sessions_isolation.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    TestSession = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def override_get_db():
+        async with TestSession() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    orig_session_local = al.AsyncSessionLocal
+    al.AsyncSessionLocal = TestSession
+
+    monkeypatch.setenv("LLM_ENABLED", "false")
+    monkeypatch.setenv("LLM_ALLOW_LOCAL_FALLBACK", "true")
+    monkeypatch.setenv("LLM_RATE_LIMIT_MAX_REQUESTS", "30")
+    llm_mod.reset_llm_probe_cache()
+    reset_llm_rate_limits()
+
+    try:
+        async with TestSession() as s:
+            s.add_all([
+                FacultyProfile(email="admin_a@example.com", full_name="Admin A", appraisal_role="admin", is_active=True),
+                FacultyProfile(email="admin_b@example.com", full_name="Admin B", appraisal_role="super_admin", is_active=True),
+            ])
+            await s.commit()
+
+        hdr_a = {"Authorization": f"Bearer {create_access_token({'sub': 'admin_a@example.com', 'email': 'admin_a@example.com', 'appraisal_role': 'admin', 'roles': ['admin']})}"}
+        hdr_b = {"Authorization": f"Bearer {create_access_token({'sub': 'admin_b@example.com', 'email': 'admin_b@example.com', 'appraisal_role': 'super_admin', 'roles': ['super_admin']})}"}
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            # 1. Admin A starts a form conversation on Cabin PC (Turn 1 + Turn 2)
+            r1 = await ac.post(
+                "/api/v1/admin/llm/draft-form",
+                headers=hdr_a,
+                data={"prompt": "Create an appraisal form for School of Law"},
+            )
+            assert r1.status_code == 200, r1.text
+            sid_a = r1.json()["session_id"]
+            assert sid_a
+
+            r2 = await ac.post(
+                "/api/v1/admin/llm/draft-form",
+                headers=hdr_a,
+                data={
+                    "prompt": "Make it 180 marks across Teaching (100 marks) and Legal Research (80 marks).",
+                    "session_id": sid_a,
+                },
+            )
+            assert r2.status_code == 200, r2.text
+            assert r2.json()["session_id"] == sid_a
+
+            # 2. Admin A logs in on Personal Laptop -> lists & resumes exact progress!
+            lst_a = await ac.get("/api/v1/admin/llm/sessions", headers=hdr_a)
+            assert lst_a.status_code == 200
+            assert len(lst_a.json()["sessions"]) == 1
+            assert lst_a.json()["sessions"][0]["id"] == sid_a
+            assert lst_a.json()["sessions"][0]["turn_count"] == 2
+
+            res_a = await ac.get(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_a)
+            assert res_a.status_code == 200
+            body_a = res_a.json()
+            assert len(body_a["messages"]) == 4  # 2 user + 2 assistant
+            assert body_a["latest_result"]["draft"]["form_name"]
+
+            # 3. Strict Multi-Admin Isolation (Even Super Admin B CANNOT view, delete, or overwrite Admin A's chat!)
+            lst_b = await ac.get("/api/v1/admin/llm/sessions", headers=hdr_b)
+            assert lst_b.status_code == 200
+            assert lst_b.json()["sessions"] == []
+
+            assert (await ac.get(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_b)).status_code == 404
+            assert (await ac.delete(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_b)).status_code == 404
+
+            # If Admin B tries to pass Admin A's session_id on a POST, backend creates a separate session for B and leaves A untouched!
+            r_b = await ac.post(
+                "/api/v1/admin/llm/draft-form",
+                headers=hdr_b,
+                data={"prompt": "Create a Physics form with Lab Teaching (60 marks)", "session_id": sid_a},
+            )
+            assert r_b.status_code == 200
+            sid_b = r_b.json()["session_id"]
+            assert sid_b and sid_b != sid_a
+
+            # Confirm Admin A's session still has exactly 4 messages (untouched!)
+            check_a = await ac.get(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_a)
+            assert check_a.status_code == 200
+            assert len(check_a.json()["messages"]) == 4
+
+            # 4. Admin A can delete their own session cleanly
+            del_a = await ac.delete(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_a)
+            assert del_a.status_code == 200
+            assert (await ac.get(f"/api/v1/admin/llm/sessions/{sid_a}", headers=hdr_a)).status_code == 404
+
+            # Verify DB has only Admin B's session left
+            async with TestSession() as s:
+                rem = (await s.execute(select(AiCopilotSession))).scalars().all()
+                assert len(rem) == 1
+                assert rem[0].owner_email == "admin_b@example.com"
+    finally:
+        llm_mod.reset_llm_probe_cache()
+        reset_llm_rate_limits()
+        al.AsyncSessionLocal = orig_session_local
+        app.dependency_overrides.clear()
+        await engine.dispose()
