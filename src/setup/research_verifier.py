@@ -164,6 +164,62 @@ def _resolve_local_attachment_path(storage_path: Optional[str], file_url: Option
     return None
 
 
+def _extract_pdf_text_bytes(data: bytes) -> str:
+    """Extract plain text from PDF bytes using pypdf -> pymupdf (fitz) -> PyPDF2 -> raw BT/Tj fallback."""
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join((page.extract_text() or "") for page in reader.pages[:15]).strip()[:30000]
+    except ImportError:
+        pass
+
+    try:
+        import pymupdf  # type: ignore
+
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            return "\n".join(doc[i].get_text("text") for i in range(min(15, len(doc)))).strip()[:30000]
+    except ImportError:
+        pass
+
+    try:
+        import fitz  # type: ignore
+
+        with fitz.open(stream=data, filetype="pdf") as doc:
+            return "\n".join(doc[i].get_text("text") for i in range(min(15, len(doc)))).strip()[:30000]
+    except ImportError:
+        pass
+
+    try:
+        from PyPDF2 import PdfReader as LegacyPdfReader  # type: ignore
+
+        reader = LegacyPdfReader(io.BytesIO(data))
+        return "\n".join((page.extract_text() or "") for page in reader.pages[:15]).strip()[:30000]
+    except ImportError:
+        pass
+
+    # Pure-Python fallback for uncompressed/FlateDecode PDFs when optional PDF libs aren't installed locally
+    import zlib
+
+    chunks: list[str] = []
+    for raw_stream in re.findall(rb"stream\r?\n(.*?)\r?\nendstream", data, flags=re.DOTALL):
+        candidates = [raw_stream]
+        try:
+            candidates.append(zlib.decompress(raw_stream))
+        except Exception:
+            pass
+        for buf in candidates:
+            if b"Tj" in buf or b"TJ" in buf:
+                for lit in re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", buf):
+                    try:
+                        txt = lit.decode("latin-1", errors="ignore").replace(r"\(", "(").replace(r"\)", ")").replace(r"\\", "\\")
+                        if txt.strip():
+                            chunks.append(txt.strip())
+                    except Exception:
+                        continue
+    return "\n".join(chunks).strip()[:30000]
+
+
 def extract_attachment_evidence(
     *,
     file_name: Optional[str],
@@ -217,12 +273,7 @@ def extract_attachment_evidence(
         if ext == ".pdf":
             if not data[:8].startswith(b"%PDF"):
                 return {"state": "unreadable", "text": "", "ext": ext, "bytes_size": len(data), "detail": "File has .pdf extension but invalid PDF header."}
-            from pypdf import PdfReader
-            reader = PdfReader(io.BytesIO(data))
-            chunks = []
-            for page in reader.pages[:15]:
-                chunks.append(page.extract_text() or "")
-            text_out = "\n".join(chunks).strip()[:30000]
+            text_out = _extract_pdf_text_bytes(data)
         elif ext == ".docx":
             if not data[:4].startswith(b"PK\x03\x04"):
                 return {"state": "unreadable", "text": "", "ext": ext, "bytes_size": len(data), "detail": "File has .docx extension but invalid DOCX archive."}
