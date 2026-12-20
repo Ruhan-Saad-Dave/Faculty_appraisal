@@ -21,6 +21,7 @@ from .role_assignments import router as role_assignments_router
 from .maintenance import router as maintenance_router
 from .analytics_access import router as analytics_access_router
 from .llm import router as llm_router
+from .verification import router as verification_router
 
 router = APIRouter()
 
@@ -55,3 +56,4 @@ router.include_router(role_assignments_router)
 router.include_router(maintenance_router)
 router.include_router(analytics_access_router)
 router.include_router(llm_router)
+router.include_router(verification_router)

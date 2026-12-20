@@ -374,6 +374,39 @@ class AiCopilotSession(Base):
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class ResearchVerification(Base):
+    """Automated research/proof verification score + higher-authority document flags."""
+    __tablename__ = "research_verifications"
+
+    id = Column(String(64), primary_key=True)
+    faculty_email = Column(String(255), nullable=False, index=True)
+    academic_year = Column(String(32), nullable=False, index=True)
+    entry_type = Column(String(40), nullable=False)
+    entry_key = Column(String(160), nullable=False)
+    title = Column(String(400), nullable=True)
+    venue_or_publisher = Column(String(300), nullable=True)
+    identifier = Column(String(200), nullable=True)
+    attachment_name = Column(String(255), nullable=True)
+    attachment_doc_key = Column(String(120), nullable=True)
+    status = Column(String(32), nullable=False, default="pending")  # verified | partial_match | unverified | pending
+    confidence_score = Column(Integer, nullable=False, default=0)
+    checks_json = Column(Text, nullable=False, default="[]")
+    registry_source = Column(String(64), nullable=True)
+    registry_match_json = Column(Text, nullable=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+    verified_by = Column(String(255), nullable=True)
+    is_flagged = Column(Boolean, nullable=False, default=False)
+    flag_reason = Column(String(120), nullable=True)
+    flag_note = Column(Text, nullable=True)
+    flagged_by = Column(String(255), nullable=True)
+    flagged_by_role = Column(String(64), nullable=True)
+    flagged_at = Column(DateTime(timezone=True), nullable=True)
+    flag_resolved_by = Column(String(255), nullable=True)
+    flag_resolved_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 
 
 
