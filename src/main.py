@@ -131,6 +131,15 @@ async def log_requests(request: Request, call_next):
         process_time = time.time() - start_time
         logger.info(f"Request {request.method} {request.url.path} completed in {process_time:.4f}s")
         response.headers["X-Process-Time"] = str(process_time)
+        # Prevent browsers, shared campus proxies, or CDNs from caching confidential PBAS API/upload responses
+        req_path = request.url.path or ""
+        if req_path.startswith("/api/") or req_path.startswith("/uploads/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+            existing_vary = response.headers.get("Vary", "")
+            if "authorization" not in existing_vary.lower():
+                response.headers["Vary"] = f"{existing_vary}, Authorization".strip(", ")
         return response
     except Exception as e:
         # Return JSONResponse instead of re-raising — re-raising inside BaseHTTPMiddleware

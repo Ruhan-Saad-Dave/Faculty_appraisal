@@ -48,9 +48,12 @@ atexit.register(cleanup_temp_db)
 
 @pytest.fixture(scope="function", autouse=True)
 async def setup_test_db():
+    from src.setup.read_cache import clear_all_read_caches
+    clear_all_read_caches()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     yield
+    clear_all_read_caches()
 
 
 # Fix for event loop scope in pytest-asyncio

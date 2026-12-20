@@ -11,6 +11,7 @@ from src.models.core import MaintenanceAlert
 from src.setup.activity_logger import log_admin_action
 from src.setup.database import get_db
 from src.setup.dependencies import CurrentUser
+from src.setup.read_cache import get_cached, invalidate_namespace, set_cached
 
 router = APIRouter(tags=["Maintenance"])
 
@@ -91,9 +92,26 @@ class MaintenanceStartRequest(BaseModel):
 
 @router.get("/maintenance/status")
 async def get_public_maintenance_status(db: AsyncSession = Depends(get_db)):
-    """Public endpoint polled by online portals to show scheduled maintenance alerts."""
+    """Public endpoint polled by online portals to show scheduled maintenance alerts (10s non-confidential cache)."""
+    hit, cached_state = get_cached("maintenance_status", "public")
+    if hit and isinstance(cached_state, dict):
+        now = datetime.now(timezone.utc)
+        out = dict(cached_state)
+        out["server_time"] = now.isoformat()
+        if out.get("is_active") and out.get("scheduled_shutdown_at"):
+            try:
+                shutdown_dt = _as_utc(datetime.fromisoformat(out["scheduled_shutdown_at"]))
+                rem = max(0, int((shutdown_dt - now).total_seconds())) if shutdown_dt else 0
+                out["remaining_seconds"] = rem
+                out["ready_for_shutdown"] = rem == 0
+            except Exception:
+                pass
+        return out
+
     alert = await _get_singleton(db)
-    return _serialize_alert(alert, include_admin_meta=False)
+    payload = _serialize_alert(alert, include_admin_meta=False)
+    set_cached("maintenance_status", payload, key="public", ttl_seconds=10)
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +173,7 @@ async def start_maintenance_alert(
 
     await db.commit()
     await db.refresh(alert)
+    invalidate_namespace("maintenance_status")
 
     await log_admin_action(
         type="maintenance_scheduled",
@@ -190,6 +209,8 @@ async def cancel_maintenance_alert(
         alert.updated_at = now
         await db.commit()
         await db.refresh(alert)
+
+    invalidate_namespace("maintenance_status")
 
     await log_admin_action(
         type="maintenance_cancelled",
