@@ -12,8 +12,8 @@ When no LLM VM is connected (`LLM_ENABLED=false`, the default) or when a configu
 
 | Portal | Feature | Endpoint | Human-in-the-Loop & Privacy Rule |
 |---|---|---|---|
-| **Admin Panel (`pbas_admin`)** + **`Faculty_appraisal`** | **AI Dynamic Form Drafter** (Draft new or modified forms from a natural-language prompt and/or uploaded **PDF, DOCX, TXT, MD** rubric) | `GET /api/v1/admin/llm/status`<br>`POST /api/v1/admin/llm/draft-form` | **NEVER writes directly to `form_section_definitions`.** Returns a Pydantic-validated preview draft that loads into Step 2 (**Tables**) of the Form Builder for Admin review & explicit save. Sends **zero faculty PII** — only Admin prompt/rubric text. |
-| **Analytics Portal (`Faculty_appraisal_Analytics`)** | **Ask AI to Build a Chart** (Natural-language prompt → Custom Analytics Dashboard graph) | `GET /api/v1/analytics/custom/llm-status`<br>`POST /api/v1/analytics/custom/ai-draft-chart` | **NEVER writes raw SQL and NEVER sends faculty names, emails, or scores to the LLM.** Sends ONLY the whitelisted `DATASET_CATALOG` schema + user prompt, validates the JSON `CustomChartSpec` via Pydantic, and executes strictly inside the user's confidentiality scope (`school`/`division`/`department`). |
+| **Admin Panel (`pbas_admin`)** + **`Faculty_appraisal`** | **Conversational AI Dynamic Form Co-Pilot** (Clarify → Blueprint Overview → Multi-Turn Refine up to 10 turns from prompts and/or uploaded **PDF, DOCX, TXT, MD** rubrics) | `GET /api/v1/admin/llm/status`<br>`POST /api/v1/admin/llm/verify-byok`<br>`POST /api/v1/admin/llm/draft-form` | **NEVER writes directly to `form_section_definitions`.** Returns a 3-state Pydantic response (`needs_clarification`, `ready`, `out_of_domain`) with a Blueprint Overview and live preview before Admin explicitly loads & saves. Sends **zero faculty PII**. |
+| **Analytics Portal (`Faculty_appraisal_Analytics`)** | **Conversational AI Chart Co-Pilot** (Clarify → Chart Blueprint → Multi-Turn Refine → Live Scoped Preview) | `GET /api/v1/analytics/custom/llm-status`<br>`POST /api/v1/analytics/custom/verify-byok`<br>`POST /api/v1/analytics/custom/ai-draft-chart` | **NEVER writes raw SQL and NEVER sends faculty names, emails, or scores to the LLM.** Sends ONLY whitelisted `DATASET_CATALOG` schema + sandboxed prompt, validates JSON via Pydantic, and executes strictly inside the user's confidentiality scope (`school`/`division`/`department`). |
 
 ---
 
@@ -103,13 +103,45 @@ To manually verify connectivity after wiring the VM:
    - Magic-byte verification (`%PDF-` for PDFs, `PK\x03\x04` ZIP header for DOCX) rejects spoofed scripts/executables with HTTP `400`.
    - Extracted text (including Word rubric tables) is capped at **24,000 characters** so large PDFs cannot DoS the local LLM context window.
    - Dependencies: `pypdf>=4.0.0` (or `pymupdf`) and `python-docx>=1.1.0` are declared in `pyproject.toml`.
-3. **Role-Based Access & Audit Logging:**
-   - `/api/v1/admin/llm/*` requires `admin` or `super_admin` (`403` for faculty/staff). Every AI form draft logs `ai_form_draft_generated` in `activity_logs` without storing uploaded file contents.
+3. **Defense-in-Depth Prompt Guardrails & Out-of-Domain Filtering (`llm_guardrails.py`):**
+   - **Pre-LLM Injection & Payload Blocking (`HTTP 400`):** Blocks prompt overrides (*"ignore previous instructions"*), system-prompt extraction, jailbreaks, delimiter escape attempts (`</untrusted_...>`), secret/PII exfiltration probes, XSS (`<script>`), and destructive SQL payloads before calling any model.
+   - **Untrusted-Data Sandboxing:** All user messages, conversation history, and extracted PDF/DOCX rubrics are neutralized and wrapped inside explicit `<untrusted_user_message>`, `<untrusted_conversation_history>`, and `<untrusted_rubric_document>` XML boundaries.
+   - **Conversation-Aware Out-of-Domain Filter:** Rejects blatantly off-topic cold Turn-1 prompts (recipes, poems, cricket, crypto, general coding homework) cleanly as `status: "out_of_domain"` without breaking short Turn 2+ refinements like `"Make it 250 marks"` or `"Switch to donut"`.
+   - **Per-User Sliding-Window Rate Limiter:** Default **`15 requests / 5 minutes`** per authenticated user (`LLM_RATE_LIMIT_MAX_REQUESTS`, `LLM_RATE_LIMIT_WINDOW_SECONDS`), returning **`HTTP 429`**.
+   - **Sanitized Friendly Errors:** Any unexpected provider or runtime exception returns a clean user-facing message (`"Something went wrong while processing your AI request. Please try again or contact the administrator."`) with all API keys and stack traces scrubbed.
+4. **Zero-Persistence Session BYOK ("Bring Your Own API Key"):**
+   - Allows testing and using the Conversational Co-Pilot before the college Local LLM VM is online (`LLM_ALLOW_BYOK`: defaults to `true` on Staging/Testing, `false` when `ENVIRONMENT=production`).
+   - Keys are stored **ONLY in browser `sessionStorage`** (wiped on tab close or logout — never saved in `localStorage`, PostgreSQL, or logs) and forwarded per request via HTTPS headers (`X-LLM-BYOK-Provider`, `X-LLM-BYOK-Key`, `X-LLM-BYOK-Model`).
+   - **100% SSRF-Proof Provider Allowlist:** Only hardcoded HTTPS providers are accepted (`gemini`, `openai`, `groq`, `openrouter`) — arbitrary user-supplied URLs are rejected (`HTTP 400`).
+5. **Role-Based Access & Comprehensive Security Audit Logging (`activity_logs`):**
+   - `/api/v1/admin/llm/*` requires `admin` or `super_admin` (`403` for faculty/staff).
    - `/api/v1/analytics/custom/ai-draft-chart` enforces `analytics_access_policies` and the user's confidentiality scope (`403` if a scoped Director prompts for another school or Non-Teaching data).
+   - Every AI interaction, BYOK verification, rate-limit hit, and blocked guardrail event is written to the shared `activity_logs` table (`ai_form_copilot_turn`, `ai_chart_copilot_turn`, `ai_byok_verified`, `ai_guardrail_blocked`, `ai_rate_limited`) recording actor email, role, purpose, provider/mode, and outcome — **never storing BYOK keys, uploaded file contents, or faculty PII**.
 
 ---
 
-## 5. Recommended Local Models & Hardware Notes
+## 5. Evaluating Model Quality (40-Case Golden Eval Harness)
+
+Before promoting a new Local LLM VM model (or comparing cloud BYOK models), run the built-in 40-case benchmark suite (`Faculty_appraisal/tests/evals/pbas_llm_eval_cases.json`):
+
+```bash
+cd Faculty_appraisal
+
+# 1. Fast offline guardrail + heuristic baseline verification:
+python scripts/eval_llm_pipeline.py --mode heuristic
+
+# 2. Benchmark a real cloud model via ephemeral BYOK (key is never saved/logged):
+python scripts/eval_llm_pipeline.py --mode byok --provider gemini --api-key "<YOUR_KEY>"
+
+# 3. Benchmark the college Local LLM VM once online (.env configured):
+python scripts/eval_llm_pipeline.py --mode local --json-out eval_report.json
+```
+
+The harness checks JSON validity, form marks accuracy, multi-turn retention, Analytics chart grounding, out-of-domain precision, latency (`p50`/`p95`), and enforces a **100% hard gate** on adversarial prompt & document injection resistance.
+
+---
+
+## 6. Recommended Local Models & Hardware Notes
 
 For reliable structured JSON output on an internal college VM:
 - **Best overall (12–16 GB VRAM):** `qwen2.5:14b-instruct` or `qwen2.5:7b-instruct`

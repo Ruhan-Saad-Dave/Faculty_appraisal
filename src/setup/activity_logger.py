@@ -23,6 +23,8 @@ SECURITY_TYPES = frozenset({
     "forgot_password",
     "password_reset",
     "password_changed",
+    "ai_guardrail_blocked",
+    "ai_rate_limited",
 })
 
 ADMIN_TYPES = frozenset({
@@ -68,6 +70,9 @@ ADMIN_TYPES = frozenset({
     "maintenance_stopped",
     "analytics_access_updated",
     "ai_form_draft_generated",
+    "ai_form_copilot_turn",
+    "ai_chart_copilot_turn",
+    "ai_byok_verified",
 })
 
 # Verbose non-critical events that can be paused when AUDIT_LOGGING=false
