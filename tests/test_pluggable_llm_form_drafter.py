@@ -468,6 +468,7 @@ async def test_form_copilot_guardrails_multiturn_byok_audit_and_friendly_errors(
             assert r_rl.status_code == 429
     finally:
         llm_mod.reset_llm_probe_cache()
+        llm_mod.reset_llm_reliability_state()
         reset_llm_rate_limits()
         al.AsyncSessionLocal = orig_session_local
         app.dependency_overrides.clear()
@@ -585,7 +586,125 @@ async def test_admin_copilot_sessions_cross_device_sync_and_multi_admin_isolatio
                 assert rem[0].owner_email == "admin_b@example.com"
     finally:
         llm_mod.reset_llm_probe_cache()
+        llm_mod.reset_llm_reliability_state()
         reset_llm_rate_limits()
         al.AsyncSessionLocal = orig_session_local
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_llm_circuit_breaker_transient_retry_concurrency_and_telemetry(monkeypatch):
+    """Verify Circuit Breaker (CLOSED -> OPEN -> HALF_OPEN -> CLOSED), transient retry, concurrency limit & telemetry."""
+    import asyncio
+    import httpx
+    from pydantic import BaseModel
+    import src.setup.llm_client as llm_mod
+
+    class _SimpleOut(BaseModel):
+        answer: str
+
+    monkeypatch.setenv("LLM_ENABLED", "true")
+    monkeypatch.setenv("LLM_PROVIDER", "openai_compatible")
+    monkeypatch.setenv("LLM_BASE_URL", "http://10.99.0.10:11434/v1")
+    monkeypatch.setenv("LLM_MODEL", "qwen2.5:14b")
+    monkeypatch.setenv("LLM_CIRCUIT_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("LLM_CIRCUIT_COOLDOWN_SECONDS", "1.0")
+    monkeypatch.setenv("LLM_MAX_CONCURRENT_REQUESTS", "1")
+    monkeypatch.setenv("LLM_QUEUE_WAIT_SECONDS", "0.15")
+
+    llm_mod.reset_llm_probe_cache()
+    llm_mod.reset_llm_reliability_state()
+
+    try:
+        # 1. Transient ConnectError on attempt 1 -> automatic backoff retry succeeds!
+        net_calls = {"n": 0}
+
+        async def _flaky_once(cfg, sys_p, usr_p):
+            net_calls["n"] += 1
+            if net_calls["n"] == 1:
+                raise httpx.ConnectError("brief blip")
+            return '{"answer": "recovered"}'
+
+        monkeypatch.setattr(llm_mod, "call_llm_raw", _flaky_once)
+        out, mode, _ = await llm_mod.generate_structured_json(
+            system_prompt="sys",
+            user_prompt="usr",
+            schema_cls=_SimpleOut,
+            fallback_builder=lambda: {"answer": "fb"},
+        )
+        assert out.answer == "recovered"
+        assert net_calls["n"] == 2
+        tel = llm_mod.get_llm_telemetry()
+        assert tel["transient_retry_count"] == 1
+        assert tel["success_count"] == 1
+        assert tel["circuit_state"] == "closed"
+
+        # 2. Repeated ConnectErrors trip Circuit Breaker to OPEN -> 3rd call fails fast WITHOUT calling upstream!
+        fail_calls = {"n": 0}
+
+        async def _always_down(cfg, sys_p, usr_p):
+            fail_calls["n"] += 1
+            raise httpx.ConnectError("vm down")
+
+        monkeypatch.setattr(llm_mod, "call_llm_raw", _always_down)
+        for _ in range(2):
+            with pytest.raises(llm_mod.LlmUnavailableError):
+                await llm_mod.generate_structured_json(
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    schema_cls=_SimpleOut,
+                    fallback_builder=lambda: {"answer": "fb"},
+                )
+
+        assert llm_mod.get_llm_telemetry()["circuit_state"] == "open"
+        calls_before_fast_fail = fail_calls["n"]
+        with pytest.raises(llm_mod.LlmUnavailableError):
+            await llm_mod.generate_structured_json(
+                system_prompt="sys",
+                user_prompt="usr",
+                schema_cls=_SimpleOut,
+                fallback_builder=lambda: {"answer": "fb"},
+            )
+        # Fail-fast: zero upstream calls made while OPEN!
+        assert fail_calls["n"] == calls_before_fast_fail
+
+        # Status endpoint reflects circuit open
+        st_open = await llm_mod.get_llm_status(probe=False)
+        assert st_open["available"] is False
+        assert st_open["telemetry"]["circuit_state"] == "open"
+
+        # 3. After cooldown (1s), circuit moves HALF-OPEN -> successful probe restores CLOSED!
+        await asyncio.sleep(1.05)
+
+        async def _healthy_now(cfg, sys_p, usr_p):
+            return '{"answer": "back_online"}'
+
+        monkeypatch.setattr(llm_mod, "call_llm_raw", _healthy_now)
+        out2, _, _ = await llm_mod.generate_structured_json(
+            system_prompt="sys",
+            user_prompt="usr",
+            schema_cls=_SimpleOut,
+            fallback_builder=lambda: {"answer": "fb"},
+        )
+        assert out2.answer == "back_online"
+        assert llm_mod.get_llm_telemetry()["circuit_state"] == "closed"
+
+        # 4. Concurrency Limiter (max_concurrent=1, queue_wait=0.15s) rejects 2nd simultaneous call with busy 503
+        async def _slow_llm(cfg, sys_p, usr_p):
+            await asyncio.sleep(0.35)
+            return '{"answer": "slow_ok"}'
+
+        monkeypatch.setattr(llm_mod, "call_llm_raw", _slow_llm)
+        t1 = asyncio.create_task(
+            llm_mod.generate_structured_json("sys", "u1", _SimpleOut, lambda: {"answer": "fb"})
+        )
+        await asyncio.sleep(0.05)  # Ensure t1 holds the sole concurrency slot
+        with pytest.raises(llm_mod.LlmUnavailableError, match="peak load"):
+            await llm_mod.generate_structured_json("sys", "u2", _SimpleOut, lambda: {"answer": "fb"})
+        res1, _, _ = await t1
+        assert res1.answer == "slow_ok"
+        assert llm_mod.get_llm_telemetry()["rejected_busy_count"] == 1
+    finally:
+        llm_mod.reset_llm_probe_cache()
+        llm_mod.reset_llm_reliability_state()

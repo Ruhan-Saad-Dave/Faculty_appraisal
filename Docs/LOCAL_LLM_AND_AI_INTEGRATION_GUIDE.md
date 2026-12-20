@@ -1,5 +1,7 @@
 # Pluggable Local LLM & AI Integration Guide (PBAS Ecosystem)
 
+> **Future Developers & Maintainers:** Read [`LLM_ARCHITECTURE_FOR_DEVELOPERS.md`](LLM_ARCHITECTURE_FOR_DEVELOPERS.md) for the complete request lifecycle diagram, Circuit Breaker & Concurrency Semaphore tuning, file-by-file ownership map, 7-step safety checklist for adding new AI features, and troubleshooting runbook.
+
 PBAS includes a **provider-agnostic, pluggable Local LLM architecture** designed to connect to an internal university/college LLM VM (such as **Ollama**, **vLLM**, **llama.cpp server**, **TGI**, **LiteLLM**, or a custom internal HTTP wrapper) with **zero code changes** — purely via `.env`.
 
 When no LLM VM is connected (`LLM_ENABLED=false`, the default) or when a configured LLM VM is unreachable, PBAS activates its **Live Availability Safety Gate**: AI endpoints return **`HTTP 503`** (`"AI features are not available right now."`) and all AI UI controls automatically disable with that notice. As soon as the LLM VM comes online, background health probes detect it and unlock AI controls automatically — **no restart required**.

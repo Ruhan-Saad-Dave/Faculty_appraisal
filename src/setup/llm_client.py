@@ -16,10 +16,12 @@ Supports connecting to an internal college LLM VM with zero code changes via `.e
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Type, TypeVar
@@ -164,9 +166,190 @@ _PROBE_CACHE: dict[str, Any] = {
     "error": None,
 }
 
+BUSY_USER_MESSAGE = "The AI assistant is currently handling peak load. Please try again in a few seconds."
+
 
 class LlmUnavailableError(RuntimeError):
-    """Raised when the Local LLM service is disabled, unconfigured, or unreachable."""
+    """Raised when the Local LLM service is disabled, unconfigured, unreachable, or circuit-open."""
+
+
+def _int_env(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.getenv(name, str(default)))))
+    except Exception:
+        return default
+
+
+def _float_env(name: str, default: float, lo: float, hi: float) -> float:
+    try:
+        return max(lo, min(hi, float(os.getenv(name, str(default)))))
+    except Exception:
+        return default
+
+
+class _LlmReliabilityController:
+    """
+    Protects the college Local LLM GPU VM from overload and hanging timeouts:
+      - Circuit Breaker (CLOSED -> OPEN -> HALF_OPEN): fails fast after consecutive
+        server failures so users never wait 60s on a frozen VM.
+      - Concurrency Slot Limiter: caps simultaneous in-flight LLM calls (default 4)
+        to prevent VRAM OOM during appraisal deadline peaks.
+      - Secret-Free Telemetry: tracks counts & average latency for Admin visibility.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._state = "closed"  # "closed" | "open" | "half_open"
+            self._consecutive_failures = 0
+            self._opened_at = 0.0
+            self._last_error: Optional[str] = None
+            self._active_requests = 0
+            self._total_requests = 0
+            self._success_count = 0
+            self._json_retry_count = 0
+            self._transient_retry_count = 0
+            self._error_count = 0
+            self._rejected_busy_count = 0
+            self._latency_total_ms = 0.0
+            self._latency_samples = 0
+
+    def _threshold(self) -> int:
+        return _int_env("LLM_CIRCUIT_FAILURE_THRESHOLD", 3, 1, 20)
+
+    def _cooldown(self) -> float:
+        return _float_env("LLM_CIRCUIT_COOLDOWN_SECONDS", 60.0, 1.0, 600.0)
+
+    def _max_concurrent(self) -> int:
+        return _int_env("LLM_MAX_CONCURRENT_REQUESTS", 4, 1, 32)
+
+    def _queue_wait(self) -> float:
+        return _float_env("LLM_QUEUE_WAIT_SECONDS", 10.0, 0.05, 60.0)
+
+    def check_server_circuit(self) -> None:
+        """Raise LlmUnavailableError immediately if the shared server LLM circuit is OPEN."""
+        now = time.monotonic()
+        with self._lock:
+            if self._state == "open":
+                elapsed = now - self._opened_at
+                if elapsed < self._cooldown():
+                    raise LlmUnavailableError(UNAVAILABLE_USER_MESSAGE)
+                # Cooldown expired -> allow 1 probe call
+                self._state = "half_open"
+
+    def is_circuit_open(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._state == "open":
+                if (now - self._opened_at) < self._cooldown():
+                    return True
+                self._state = "half_open"
+            return False
+
+    def record_server_success(self) -> None:
+        with self._lock:
+            self._consecutive_failures = 0
+            self._state = "closed"
+            self._last_error = None
+
+    def record_server_failure(self, err_label: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._consecutive_failures += 1
+            self._last_error = str(err_label or "UpstreamError")[:120]
+            if self._state == "half_open" or self._consecutive_failures >= self._threshold():
+                self._state = "open"
+                self._opened_at = now
+
+    async def acquire_slot_async(self) -> None:
+        deadline = time.monotonic() + self._queue_wait()
+        max_c = self._max_concurrent()
+        while True:
+            with self._lock:
+                if self._active_requests < max_c:
+                    self._active_requests += 1
+                    return
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    self._rejected_busy_count += 1
+                raise LlmUnavailableError(BUSY_USER_MESSAGE)
+            await asyncio.sleep(0.05)
+
+    def release_slot(self) -> None:
+        with self._lock:
+            self._active_requests = max(0, self._active_requests - 1)
+
+    def record_request_start(self) -> None:
+        with self._lock:
+            self._total_requests += 1
+
+    def record_json_retry(self) -> None:
+        with self._lock:
+            self._json_retry_count += 1
+
+    def record_transient_retry(self) -> None:
+        with self._lock:
+            self._transient_retry_count += 1
+
+    def record_outcome(self, *, ok: bool, latency_ms: float) -> None:
+        with self._lock:
+            if ok:
+                self._success_count += 1
+            else:
+                self._error_count += 1
+            self._latency_total_ms += max(0.0, latency_ms)
+            self._latency_samples += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        cooldown = self._cooldown()
+        max_c = self._max_concurrent()
+        with self._lock:
+            state = self._state
+            remaining = 0
+            if state == "open":
+                rem_f = cooldown - (now - self._opened_at)
+                if rem_f <= 0:
+                    state = "half_open"
+                    remaining = 0
+                else:
+                    remaining = max(1, int(rem_f))
+            avg_ms = (
+                round(self._latency_total_ms / self._latency_samples, 1)
+                if self._latency_samples > 0
+                else 0.0
+            )
+            return {
+                "circuit_state": state,
+                "consecutive_failures": self._consecutive_failures,
+                "cooldown_remaining_seconds": remaining,
+                "last_error": self._last_error,
+                "active_requests": self._active_requests,
+                "max_concurrent": max_c,
+                "total_requests": self._total_requests,
+                "success_count": self._success_count,
+                "json_retry_count": self._json_retry_count,
+                "transient_retry_count": self._transient_retry_count,
+                "error_count": self._error_count,
+                "rejected_busy_count": self._rejected_busy_count,
+                "avg_latency_ms": avg_ms,
+            }
+
+
+_RELIABILITY = _LlmReliabilityController()
+
+
+def get_llm_telemetry() -> dict[str, Any]:
+    """Return secret-free LLM reliability & concurrency telemetry."""
+    return _RELIABILITY.snapshot()
+
+
+def reset_llm_reliability_state() -> None:
+    """Reset circuit breaker, active slots, and telemetry counters (used in unit tests)."""
+    _RELIABILITY.reset()
 
 
 def reset_llm_probe_cache() -> None:
@@ -383,42 +566,81 @@ async def generate_structured_json(
         else f"llm:{cfg.provider}:{cfg.model}"
     )
 
-    last_err = ""
-    current_prompt = user_prompt
-    for attempt in range(2):
-        try:
-            raw_text = await call_llm_raw(cfg, system_prompt, current_prompt)
-            obj = extract_json_object(raw_text)
-            validated = schema_cls.model_validate(obj)
-            return validated, source_tag, warnings
-        except (ValueError, ValidationError) as exc:
-            last_err = redact_secret(str(exc), cfg.api_key)
-            logger.warning("LLM structured JSON validation failed (attempt %d): %s", attempt + 1, last_err)
-            current_prompt = (
-                f"{user_prompt}\n\n"
-                f"IMPORTANT: Your previous JSON response failed schema validation with:\n{last_err}\n"
-                "Return ONLY a single valid JSON object matching the exact schema."
-            )
-        except httpx.HTTPStatusError as exc:
-            status_code = exc.response.status_code if exc.response is not None else 502
-            logger.error("LLM HTTP status error (%s, status=%s): %s", source_tag, status_code, redact_secret(str(exc), cfg.api_key))
-            if using_byok and status_code in (401, 403):
-                raise ValueError("Your BYOK API key was rejected by the AI provider. Please verify your key.") from exc
-            if using_byok and status_code == 429:
-                raise RuntimeError("Your AI provider rate-limited this request. Please wait a moment and try again.") from exc
-            if not using_byok:
-                reset_llm_probe_cache()
-                raise LlmUnavailableError(UNAVAILABLE_USER_MESSAGE) from exc
-            raise RuntimeError(DEFAULT_FRIENDLY_ERROR) from exc
-        except httpx.HTTPError as exc:
-            logger.error("LLM HTTP error (%s): %s", source_tag, redact_secret(str(exc), cfg.api_key))
-            if not using_byok:
-                reset_llm_probe_cache()
-                raise LlmUnavailableError(UNAVAILABLE_USER_MESSAGE) from exc
-            raise RuntimeError(DEFAULT_FRIENDLY_ERROR) from exc
+    if not using_byok:
+        _RELIABILITY.check_server_circuit()
 
-    logger.error("LLM output failed schema validation after retry (%s): %s", source_tag, last_err)
-    raise RuntimeError(DEFAULT_FRIENDLY_ERROR)
+    await _RELIABILITY.acquire_slot_async()
+    _RELIABILITY.record_request_start()
+    t_start = time.monotonic()
+
+    try:
+        last_err = ""
+        current_prompt = user_prompt
+        for attempt in range(2):
+            try:
+                # Inner 1-retry backoff for transient network blips (ConnectError / ReadTimeout / 502-504)
+                raw_text = ""
+                for net_try in range(2):
+                    try:
+                        raw_text = await call_llm_raw(cfg, system_prompt, current_prompt)
+                        break
+                    except httpx.HTTPStatusError as exc:
+                        sc = exc.response.status_code if exc.response is not None else 502
+                        if sc in (502, 503, 504) and net_try == 0:
+                            _RELIABILITY.record_transient_retry()
+                            await asyncio.sleep(0.35)
+                            continue
+                        raise
+                    except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError):
+                        if net_try == 0:
+                            _RELIABILITY.record_transient_retry()
+                            await asyncio.sleep(0.35)
+                            continue
+                        raise
+
+                obj = extract_json_object(raw_text)
+                validated = schema_cls.model_validate(obj)
+                if not using_byok:
+                    _RELIABILITY.record_server_success()
+                _RELIABILITY.record_outcome(ok=True, latency_ms=(time.monotonic() - t_start) * 1000.0)
+                return validated, source_tag, warnings
+            except (ValueError, ValidationError) as exc:
+                last_err = redact_secret(str(exc), cfg.api_key)
+                if attempt == 0:
+                    _RELIABILITY.record_json_retry()
+                logger.warning("LLM structured JSON validation failed (attempt %d): %s", attempt + 1, last_err)
+                current_prompt = (
+                    f"{user_prompt}\n\n"
+                    f"IMPORTANT: Your previous JSON response failed schema validation with:\n{last_err}\n"
+                    "Return ONLY a single valid JSON object matching the exact schema."
+                )
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 502
+                logger.error("LLM HTTP status error (%s, status=%s): %s", source_tag, status_code, redact_secret(str(exc), cfg.api_key))
+                _RELIABILITY.record_outcome(ok=False, latency_ms=(time.monotonic() - t_start) * 1000.0)
+                if using_byok and status_code in (401, 403):
+                    raise ValueError("Your BYOK API key was rejected by the AI provider. Please verify your key.") from exc
+                if using_byok and status_code == 429:
+                    raise RuntimeError("Your AI provider rate-limited this request. Please wait a moment and try again.") from exc
+                if not using_byok:
+                    _RELIABILITY.record_server_failure(f"HTTP {status_code}")
+                    reset_llm_probe_cache()
+                    raise LlmUnavailableError(UNAVAILABLE_USER_MESSAGE) from exc
+                raise RuntimeError(DEFAULT_FRIENDLY_ERROR) from exc
+            except httpx.HTTPError as exc:
+                logger.error("LLM HTTP error (%s): %s", source_tag, redact_secret(str(exc), cfg.api_key))
+                _RELIABILITY.record_outcome(ok=False, latency_ms=(time.monotonic() - t_start) * 1000.0)
+                if not using_byok:
+                    _RELIABILITY.record_server_failure(type(exc).__name__)
+                    reset_llm_probe_cache()
+                    raise LlmUnavailableError(UNAVAILABLE_USER_MESSAGE) from exc
+                raise RuntimeError(DEFAULT_FRIENDLY_ERROR) from exc
+
+        _RELIABILITY.record_outcome(ok=False, latency_ms=(time.monotonic() - t_start) * 1000.0)
+        logger.error("LLM output failed schema validation after retry (%s): %s", source_tag, last_err)
+        raise RuntimeError(DEFAULT_FRIENDLY_ERROR)
+    finally:
+        _RELIABILITY.release_slot()
 
 
 async def probe_llm_endpoint(cfg: LlmConfig) -> tuple[bool, Optional[str]]:
@@ -450,6 +672,7 @@ async def get_llm_status(probe: bool = True, force: bool = False) -> dict[str, A
 
     byok_allowed = is_byok_allowed()
     byok_providers = list_byok_providers() if byok_allowed else []
+    telemetry = get_llm_telemetry()
 
     if not cfg.is_live_configured:
         if cfg.allow_local_fallback:
@@ -466,6 +689,7 @@ async def get_llm_status(probe: bool = True, force: bool = False) -> dict[str, A
                 "probe_error": None,
                 "byok_allowed": byok_allowed,
                 "byok_providers": byok_providers,
+                "telemetry": telemetry,
             }
         return {
             "enabled": cfg.enabled,
@@ -480,6 +704,24 @@ async def get_llm_status(probe: bool = True, force: bool = False) -> dict[str, A
             "probe_error": None,
             "byok_allowed": byok_allowed,
             "byok_providers": byok_providers,
+            "telemetry": telemetry,
+        }
+
+    if _RELIABILITY.is_circuit_open():
+        return {
+            "enabled": cfg.enabled,
+            "provider": cfg.provider,
+            "configured": True,
+            "available": False,
+            "reachable": False,
+            "model": cfg.model or None,
+            "host": cfg.safe_host,
+            "mode_label": "Circuit Open (Auto-Recovering)",
+            "reason": UNAVAILABLE_USER_MESSAGE,
+            "probe_error": telemetry.get("last_error") or "CircuitOpen",
+            "byok_allowed": byok_allowed,
+            "byok_providers": byok_providers,
+            "telemetry": telemetry,
         }
 
     reachable: Optional[bool] = None
@@ -518,4 +760,5 @@ async def get_llm_status(probe: bool = True, force: bool = False) -> dict[str, A
         "probe_error": probe_error,
         "byok_allowed": byok_allowed,
         "byok_providers": byok_providers,
+        "telemetry": telemetry,
     }
