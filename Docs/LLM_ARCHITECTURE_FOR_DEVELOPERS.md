@@ -126,3 +126,24 @@ When building upcoming features like the **Faculty Support Chatbot** or **Resear
 | **`HTTP 429` — *"Too many AI requests"*** | Single user exceeded `LLM_RATE_LIMIT_MAX_REQUESTS` (15) in 5 minutes. | Wait `Retry-After` seconds, or adjust `LLM_RATE_LIMIT_MAX_REQUESTS` if needed. |
 | **`HTTP 400`** | Guardrail blocked prompt injection/XSS/SQLi, unsupported file type/magic bytes, or unallowlisted BYOK provider. | Check Admin Panel → **Activity Logs** (`ai_guardrail_blocked`) for the exact rule triggered. |
 | **`HTTP 502` — `DEFAULT_FRIENDLY_ERROR`** | Model returned malformed JSON twice in a row (even after automatic self-repair retry) or BYOK provider errored. | Inspect backend container logs (`docker logs pbas_backend_test --tail 100`) and run `python scripts/eval_llm_pipeline.py` to check model JSON adherence; use `qwen2.5:14b-instruct` or `gemini-2.5-flash` with `LLM_TEMPERATURE=0.1–0.2`. |
+
+
+---
+
+## 9. Multi-Portal Customer Support & Marked Auto-Fill Chatbot
+
+Implemented across all 4 repositories (`Faculty_appraisal`, `Appraisal-form-2.0`, `pbas_admin`, `Faculty_appraisal_Analytics`):
+
+- **Live Dynamic Form Sync & Zero Cross-Form Leakage (`src/setup/support_chat_engine.py`, `src/api/v1/support_chat.py`):**
+  - Resolves the caller's authorized form family authoritatively from PostgreSQL (`FacultyProfile` + `School.default_form` + `FormSectionDefinition`) at request time — any Dynamic Form edit or new school form is immediately reflected with zero retraining or redeployment.
+  - Strictly isolates prompts: Standard faculty never receive Creative, Non-Teaching, or Admin schemas; Higher Authorities reviewing a subordinate pass Anti-IDOR school/department checks before loading that target's form schema.
+- **Marked Auto-Fill (Faculty & Higher Authorities):**
+  - Server-side `validate_autofill_payload()` drops hallucinated column keys, clamps numeric values to live `maxMarks`, and restricts Higher-Authority suggestions to draft `reviewer_remark` / `reviewer_score_suggestion` (NEVER auto-approving, auto-rejecting, or auto-submitting).
+  - UI displays an unmistakable amber **`✨ AI-Filled — Please Verify`** banner with **Confirm (`✓`)** and **Undo (`↩`)** controls.
+- **Voice Input, Ephemeral Document Upload & PII-Scrubbed Persistence:**
+  - Browser-native Web Speech API (`SpeechRecognition`) dictation across Faculty, Reviewer, and Admin portals.
+  - Optional ephemeral PDF/DOCX/TXT attachment (`SUPPORT_CHAT_ALLOW_DOC_UPLOAD=true`, <= 2 MB, <= 4,000 chars) extracted strictly in memory and NEVER saved to disk or PostgreSQL.
+  - `src/setup/pii_scrubber.py` redacts emails, phone numbers, Aadhaar, PAN, IFSC, JWTs, API keys, and credentials before saving chat history into `ai_copilot_sessions`; **Clear Chat** permanently deletes persisted rows.
+- **Offline Safety Gate & Automated 32-Case Evaluator:**
+  - Enforces `HTTP 503` (`"AI features are not available right now."`) when the Local LLM VM is offline, while `/api/v1/support-chat/quick-help` serves live-schema FAQs offline.
+  - Automated 32-case evaluation suite (`tests/evals/support_chatbot_eval_cases.json` + `tests/test_support_chatbot.py`) and `activity_logs` monitoring telemetry (`support_chat_turn`, `support_chat_autofill_event`, `support_chat_cleared`, `support_chat_guardrail_blocked`, `support_chat_rate_limited`).

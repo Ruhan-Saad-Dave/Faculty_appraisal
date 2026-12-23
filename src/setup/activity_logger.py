@@ -25,6 +25,8 @@ SECURITY_TYPES = frozenset({
     "password_changed",
     "ai_guardrail_blocked",
     "ai_rate_limited",
+    "support_chat_guardrail_blocked",
+    "support_chat_rate_limited",
 })
 
 ADMIN_TYPES = frozenset({
@@ -76,6 +78,10 @@ ADMIN_TYPES = frozenset({
     "ai_form_copilot_turn",
     "ai_chart_copilot_turn",
     "ai_byok_verified",
+    "support_chat_turn",
+    "support_chat_autofill_event",
+    "support_chat_cleared",
+    "support_chat_byok_verified",
 })
 
 # Verbose non-critical events that can be paused when AUDIT_LOGGING=false

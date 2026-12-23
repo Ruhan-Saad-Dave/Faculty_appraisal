@@ -22,6 +22,7 @@ from .maintenance import router as maintenance_router
 from .analytics_access import router as analytics_access_router
 from .llm import router as llm_router
 from .verification import router as verification_router
+from .support_chat import router as support_chat_router
 
 router = APIRouter()
 
@@ -57,3 +58,4 @@ router.include_router(maintenance_router)
 router.include_router(analytics_access_router)
 router.include_router(llm_router)
 router.include_router(verification_router)
+router.include_router(support_chat_router)
