@@ -881,7 +881,16 @@ def build_scoped_quick_help(ctx: ResolvedSupportContext, active_section_code: Op
                 "part": s.get("part") or "",
                 "title": s["title"],
                 "max_marks": s.get("max_marks"),
-                "columns": [c.get("key") for c in (s.get("columns") or [])],
+                "columns": [
+                    {
+                        "key": c.get("key"),
+                        "label": c.get("label") or c.get("key"),
+                        "type": c.get("type") or "text",
+                        "maxMarks": c.get("maxMarks"),
+                    }
+                    for c in (s.get("columns") or [])
+                    if c.get("key")
+                ],
             }
             for s in ctx.sections
         ],
@@ -892,13 +901,21 @@ def build_scoped_quick_help(ctx: ResolvedSupportContext, active_section_code: Op
 # LLM Prompt Builder & Deterministic Test Fallback
 # ---------------------------------------------------------------------------
 
-def _build_schema_prompt_block(ctx: ResolvedSupportContext, active_section_code: Optional[str]) -> str:
+def _build_schema_prompt_block(
+    ctx: ResolvedSupportContext,
+    active_section_code: Optional[str],
+    active_column_key: Optional[str] = None,
+) -> str:
     lines = [
         f"AUTHORIZED_PORTAL: {ctx.portal}",
         f"USER_ROLE_MODE: {ctx.role_mode} ({ctx.display_role})",
         f"AUTHORIZED_FORM_FAMILY: {ctx.form_family} ({ctx.form_label})",
         f"ACADEMIC_YEAR: {ctx.academic_year}",
     ]
+    if active_section_code:
+        lines.append(f"USER_TAGGED_TABLE_CODE: {active_section_code}")
+    if active_column_key:
+        lines.append(f"USER_TAGGED_COLUMN_KEY: {active_column_key} (focus your explanation specifically on this column!)")
     if ctx.kb_items:
         lines.append("PORTAL_GUIDELINES:")
         for kb in ctx.kb_items:
@@ -924,6 +941,7 @@ def _local_deterministic_support_reply(
     message: str,
     ctx: ResolvedSupportContext,
     active_section_code: Optional[str],
+    active_column_key: Optional[str] = None,
     attachment_text: str,
 ) -> SupportChatTurnOutput:
     """
@@ -1057,19 +1075,33 @@ def _local_deterministic_support_reply(
         )
 
     sec_title = target_sec["title"] if target_sec else ctx.form_label
+    tagged_col_obj = None
+    if target_sec and active_column_key:
+        tagged_col_obj = next(
+            (c for c in (target_sec.get("columns") or []) if str(c.get("key") or "").lower() == active_column_key.lower()),
+            None,
+        )
     col_labels = ", ".join(c.get("label") or c["key"] for c in (target_sec.get("columns") or [])[:6]) if target_sec else ""
     guidance = [
         f"Section: {sec_title}" + (f" (Max {target_sec['max_marks']} marks)" if target_sec and target_sec.get("max_marks") is not None else ""),
     ]
+    if tagged_col_obj:
+        mx_txt = f", Max: {tagged_col_obj['maxMarks']}" if tagged_col_obj.get("maxMarks") is not None else ""
+        opts_txt = f", Allowed options: {', '.join(tagged_col_obj['options'][:8])}" if tagged_col_obj.get("options") else ""
+        guidance.insert(
+            0,
+            f"Tagged Column '{tagged_col_obj.get('label') or tagged_col_obj['key']}' (type: {tagged_col_obj.get('type', 'text')}{mx_txt}{opts_txt}).",
+        )
     if col_labels:
         guidance.append(f"Required / available fields: {col_labels}.")
     if target_sec and target_sec.get("requires_proof"):
         guidance.append("Attach supporting proof (PDF/image) before final submission.")
 
+    col_focus = f" (specifically the '{tagged_col_obj.get('label') or tagged_col_obj['key']}' column)" if tagged_col_obj else ""
     return SupportChatTurnOutput(
         status="answered",
         reply=(
-            f"Based on your assigned form ({ctx.form_label}), here is how to fill {sec_title}"
+            f"Based on your assigned form ({ctx.form_label}), here is how to fill {sec_title}{col_focus}"
             + (" along with a marked AI draft row you can review and apply." if autofill else ".")
         ),
         guidance_points=guidance,
@@ -1095,6 +1127,7 @@ async def generate_support_chat_response(
     history: List[Dict[str, str]],
     ctx: ResolvedSupportContext,
     active_section_code: Optional[str] = None,
+    active_column_key: Optional[str] = None,
     attachment_text: str = "",
     byok_config: Optional[LlmConfig] = None,
     byok_provider_key: Optional[str] = None,
@@ -1141,7 +1174,7 @@ async def generate_support_chat_response(
     # 4. Live LLM call via shared circuit-breaker/concurrency-protected client
     #    (automatically enforces HTTP 503 via LlmUnavailableError when offline & no BYOK,
     #     or runs fallback_builder when LLM_ALLOW_LOCAL_FALLBACK=true in tests/evals)
-    schema_block = _build_schema_prompt_block(ctx, active_section_code)
+    schema_block = _build_schema_prompt_block(ctx, active_section_code, active_column_key)
     system_prompt = (
         "You are the official PBAS (Performance Based Appraisal System) Support & Form Assistant.\n"
         "STRICT SECURITY & ISOLATION RULES:\n"
@@ -1181,6 +1214,7 @@ async def generate_support_chat_response(
             message=message,
             ctx=ctx,
             active_section_code=active_section_code,
+            active_column_key=active_column_key,
             attachment_text=attachment_text,
         )
         return det.model_dump()
