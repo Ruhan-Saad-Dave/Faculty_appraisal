@@ -82,6 +82,8 @@ ADMIN_TYPES = frozenset({
     "support_chat_autofill_event",
     "support_chat_cleared",
     "support_chat_byok_verified",
+    "erp_prefill_pushed",
+    "erp_sync_triggered",
 })
 
 # Verbose non-critical events that can be paused when AUDIT_LOGGING=false

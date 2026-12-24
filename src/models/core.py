@@ -407,6 +407,23 @@ class ResearchVerification(Base):
     updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class ErpPrefillRecord(Base):
+    """Idempotent staging table for future college ERP auto-fill records (section-agnostic)."""
+    __tablename__ = "erp_prefill_records"
+
+    id = Column(String(64), primary_key=True)
+    faculty_email = Column(String(255), nullable=False, index=True)
+    academic_year = Column(String(32), nullable=False, index=True)
+    erp_source = Column(String(64), nullable=False)
+    section_code = Column(String(120), nullable=False)
+    external_record_id = Column(String(160), nullable=False)
+    payload_json = Column(Text, nullable=False, default="{}")
+    is_read_only = Column(Boolean, nullable=False, default=False)
+    synced_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 
 
 
